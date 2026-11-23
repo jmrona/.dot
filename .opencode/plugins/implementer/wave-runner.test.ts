@@ -100,13 +100,20 @@ describe('runWave', () => {
     }
   })
 
-  it('verifies a task whose implementer reports DONE and whose reviewer passes first time', async () => {
-    const { dependencies, gate } = dependenciesFor([DONE, PASS])
-    const result = await runWave(buildPlan(), dependencies)
+  it('verifies a first-pass task and records its child progress and metadata', async () => {
+    const { dependencies, gate, runner } = dependenciesFor([DONE, PASS])
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.status, 'completed')
     assert.equal(result.tasks.T1.state, 'verified')
     assert.equal(result.tasks.T1.rounds, 0)
     assert.equal(gate.inputs.length, 1)
+    assert.deepEqual(progress.state().steps.map((step) => `${step.phase}:${step.attempt}:${step.state}:${step.sessionID}`), [
+      'implement:0:done:child-0', 'review:0:done:child-1',
+    ])
+    assert.equal(progress.state().steps[0].title, 'Title T1')
+    assert.equal(runner.specs[0].model, 'model-a')
+    assert.equal(progress.state().steps[0].model, runner.specs[0].model)
   })
 
   it('carries the wave, held and remaining ids from the plan', async () => {
@@ -142,11 +149,15 @@ describe('runWave', () => {
     assert.equal(result.tasks.T1.reason, 'implementer returned NEEDS_CONTEXT')
   })
 
-  it('blocks a task when its implementer child run fails', async () => {
+  it('blocks a task and records failed progress when its implementer child run fails', async () => {
     const { dependencies } = dependenciesFor([childFailure('child-timeout')])
-    const result = await runWave(buildPlan(), dependencies)
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.tasks.T1.state, 'blocked')
     assert.equal(result.tasks.T1.reason, 'child-timeout')
+    assert.deepEqual(progress.state().steps.map((step) => `${step.phase}:${step.attempt}:${step.state}:${step.sessionID}`), [
+      'implement:0:failed:child-0',
+    ])
   })
 
   it('blocks a task when a correction implementer returns BLOCKED', async () => {
@@ -164,11 +175,13 @@ describe('runWave', () => {
     assert.equal(result.tasks.T1.reason, 'child-timeout')
   })
 
-  it('counts a reviewer invalid-report as a FAIL and corrects the task', async () => {
+  it('records an invalid review as failed and corrects the task', async () => {
     const { dependencies, runner } = dependenciesFor([DONE, childFailure('invalid-report'), DONE, PASS])
-    const result = await runWave(buildPlan(), dependencies)
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.tasks.T1.rounds, 1)
     assert.match(runner.specs[2].text, /The reviewer returned no valid verdict\./)
+    assert.equal(progress.state().steps.map((step) => `${step.phase}:${step.attempt}:${step.state}:${step.sessionID}`)[1], 'review:0:failed:child-1')
   })
 
   it('sends the JSON reply instruction to implementer and reviewer children', async () => {
@@ -180,12 +193,14 @@ describe('runWave', () => {
     assert.equal(runner.specs[1].slotKey, 'T1:review:0')
   })
 
-  it('skips the gate and completes with a null gate when no task reaches review', async () => {
+  it('skips the gate and records skipped progress when no task reaches review', async () => {
     const { dependencies, gate } = dependenciesFor([childFailure('session-error: boom')])
-    const result = await runWave(buildPlan(), dependencies)
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.status, 'completed')
     assert.equal(result.gate, null)
     assert.equal(gate.inputs.length, 0)
+    assert.equal(progress.state().gate.state, 'skipped')
   })
 
   it('passes the base SHA, proof commands and attributable paths to the gate', async () => {
@@ -197,41 +212,53 @@ describe('runWave', () => {
     })
   })
 
-  it('aborts with the commit reason when HEAD moved', async () => {
+  it('aborts with the commit reason and records a failed gate when HEAD moved', async () => {
     const moved = { ...PASSING_GATE, headMoved: true, headSha: 'new111' }
     const { dependencies } = dependenciesFor([DONE, PASS], moved)
-    const result = await runWave(buildPlan(), dependencies)
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.status, 'aborted')
     assert.match(result.reason ?? '', /HEAD moved from base000 to new111, so a subagent committed/)
     assert.equal(result.tasks.T1.state, 'reviewed')
+    assert.equal(progress.state().gate.state, 'failed')
   })
 
-  it('reports gate-failed and keeps tasks reviewed when the gate does not pass', async () => {
+  it('reports gate-failed and records failed progress when the gate does not pass', async () => {
     const { dependencies } = dependenciesFor([DONE, PASS], { ...PASSING_GATE, passed: false })
-    const result = await runWave(buildPlan(), dependencies)
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.status, 'gate-failed')
     assert.equal(result.tasks.T1.state, 'reviewed')
+    assert.equal(progress.state().gate.state, 'failed')
   })
 
-  it('aborts with reason cancelled and runs no gate when the signal is aborted', async () => {
+  it('aborts on cancellation, records the skipped gate and removes progress', async () => {
     const controller = new AbortController()
     controller.abort()
     const { dependencies, gate } = dependenciesFor([DONE, PASS], undefined, controller.signal)
-    const result = await runWave(buildPlan(), dependencies)
+    const progress = progressRecorder()
+    const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.status, 'aborted')
     assert.equal(result.reason, 'cancelled')
     assert.equal(result.gate, null)
     assert.equal(gate.inputs.length, 0)
+    assert.equal(progress.state().gate.state, 'skipped')
+    assert.equal(progress.removals(), 1)
   })
 })
 
 describe('child prompts', () => {
-  it('starts each implementer text with the subagent preamble and then the implementer template from the dependencies', async () => {
+  it('starts the implementer text with the subagent policy preamble and implementer template', async () => {
     const { dependencies, runner } = dependenciesFor([DONE, PASS])
 
     await runWave(buildPlan(), dependencies)
 
     assert.ok(runner.specs[0].text.startsWith(`${SUBAGENT_PREAMBLE}\n\nTEMPLATE IMPLEMENTER`))
+    const deliveredPreamble = runner.specs[0].text.slice(0, runner.specs[0].text.indexOf('\n\nTEMPLATE IMPLEMENTER'))
+    assert.match(deliveredPreamble, /Subagent Exemption of the skills policy applies\./)
+    assert.match(deliveredPreamble, /Do not run brainstorming, the design router or any other workflow skill/)
+    assert.match(deliveredPreamble, /do not ask the user anything/)
+    assert.match(deliveredPreamble, /The Task section below gives the value of every bracketed placeholder/)
   })
 
   it('starts each reviewer text with the subagent preamble and then the reviewer template from the dependencies', async () => {
@@ -248,13 +275,6 @@ describe('child prompts', () => {
     await runWave(buildPlan(), dependencies)
 
     assert.match(runner.specs[1].text, /Read every path in writes in full, because git diff omits new untracked files\./)
-  })
-
-  it('the subagent preamble invokes the Subagent Exemption and forbids brainstorming and questions to the user', () => {
-    assert.match(SUBAGENT_PREAMBLE, /Subagent Exemption/)
-    assert.match(SUBAGENT_PREAMBLE, /brainstorming/)
-    assert.match(SUBAGENT_PREAMBLE, /ask the user/)
-    assert.match(SUBAGENT_PREAMBLE, /Task section below gives the value of every bracketed placeholder/)
   })
 })
 
@@ -275,21 +295,6 @@ describe('runWave progress', () => {
   const stepSummary = (progress: WaveProgress) =>
     progress.steps.map((step) => `${step.phase}:${step.attempt}:${step.state}:${step.sessionID}`)
 
-  it('records implement and review steps as done with their session IDs', async () => {
-    const { dependencies } = dependenciesFor([DONE, PASS])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.deepEqual(stepSummary(progress.state()), ['implement:0:done:child-0', 'review:0:done:child-1'])
-  })
-
-  it('records the title and model of a step', async () => {
-    const { dependencies } = dependenciesFor([DONE, PASS])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.state().steps[0].title, 'Title T1')
-    assert.equal(progress.state().steps[0].model, 'model-a')
-  })
-
   it('records review 0, correct 1 and review 1 after a FAIL review', async () => {
     const { dependencies } = dependenciesFor([DONE, failVerdict('x'), DONE, PASS])
     const progress = progressRecorder()
@@ -299,28 +304,7 @@ describe('runWave progress', () => {
     ])
   })
 
-  it('records a failed child step as failed', async () => {
-    const { dependencies } = dependenciesFor([childFailure('child-timeout')])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.deepEqual(stepSummary(progress.state()), ['implement:0:failed:child-0'])
-  })
-
-  it('records a review with an invalid report as failed', async () => {
-    const { dependencies } = dependenciesFor([DONE, childFailure('invalid-report'), DONE, PASS])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(stepSummary(progress.state())[1], 'review:0:failed:child-1')
-  })
-
-  it('records the gate as passed after a passing gate', async () => {
-    const { dependencies } = dependenciesFor([DONE, PASS])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.state().gate.state, 'passed')
-  })
-
-  it('records the gate as running while the proof commands run', async () => {
+  it('records the gate as running during proof and passed after proof', async () => {
     const { dependencies } = dependenciesFor([DONE, PASS])
     const progress = progressRecorder()
     let stateDuringGate = ''
@@ -330,52 +314,7 @@ describe('runWave progress', () => {
     }
     await runWave(buildPlan(), { ...dependencies, runGate, progress: progress.recorder })
     assert.equal(stateDuringGate, 'running')
-  })
-
-  it('records the gate as failed after a failing gate', async () => {
-    const { dependencies } = dependenciesFor([DONE, PASS], { ...PASSING_GATE, passed: false })
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.state().gate.state, 'failed')
-  })
-
-  it('records the gate as failed when HEAD moved', async () => {
-    const { dependencies } = dependenciesFor([DONE, PASS], { ...PASSING_GATE, headMoved: true })
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.state().gate.state, 'failed')
-  })
-
-  it('records the gate as skipped when no task reaches review', async () => {
-    const { dependencies } = dependenciesFor([childFailure('boom')])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.state().gate.state, 'skipped')
-  })
-
-  it('records the gate as skipped when the signal is aborted', async () => {
-    const controller = new AbortController()
-    controller.abort()
-    const { dependencies } = dependenciesFor([DONE, PASS], undefined, controller.signal)
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.state().gate.state, 'skipped')
-  })
-
-  it('removes the progress once after a normal wave', async () => {
-    const { dependencies } = dependenciesFor([DONE, PASS])
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.removals(), 1)
-  })
-
-  it('removes the progress once after an aborted wave', async () => {
-    const controller = new AbortController()
-    controller.abort()
-    const { dependencies } = dependenciesFor([DONE, PASS], undefined, controller.signal)
-    const progress = progressRecorder()
-    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
-    assert.equal(progress.removals(), 1)
+    assert.equal(progress.state().gate.state, 'passed')
   })
 
   it('removes the progress once and rethrows when runGate throws', async () => {
