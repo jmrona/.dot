@@ -250,3 +250,102 @@ test('run returns cancelled without creating a child when the signal is already 
   assert.deepEqual(result, { ok: false, reason: 'cancelled' })
   assert.deepEqual(fake.calls, [])
 })
+
+function immediateCheckpoint(): Promise<undefined> {
+  return new Promise((resolve) => setImmediate(resolve, undefined))
+}
+
+test('a successful hard run holds its slot until its child finishes', async (context) => {
+  const fake = createFakeApi()
+  let enterWait: () => void = () => {}
+  let finishWait: () => void = () => {}
+  let enterReport: () => void = () => {}
+  let finishReport: () => void = () => {}
+  const waitEntered = new Promise<void>((resolve) => { enterWait = resolve })
+  const waitFinished = new Promise<void>((resolve) => { finishWait = resolve })
+  const reportEntered = new Promise<void>((resolve) => { enterReport = resolve })
+  const reportFinished = new Promise<void>((resolve) => { finishReport = resolve })
+  const api: ChildSessionApi = {
+    session: {
+      ...fake.api.session,
+      wait: () => { enterWait(); return waitFinished },
+      context: async () => { enterReport(); await reportFinished; return jsonReport({ status: 'DONE' }) },
+    },
+  }
+  const semaphore = createSlotSemaphore(1, async () => true)
+  const release = context.mock.method(semaphore, 'release')
+  const runner = createChildSessionRunner({ api, semaphore, hardModel: HARD_MODEL, timeoutSeconds: 5 })
+  const controller = new AbortController()
+  const running = runner.run(specFor({ model: HARD_MODEL }))
+  let competitor: Promise<boolean> | undefined
+
+  try {
+    assert.equal(await Promise.race([waitEntered.then(() => true), immediateCheckpoint()]), true, 'child must enter wait')
+    competitor = semaphore.acquire('competitor', 'competitor-call', controller.signal)
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), undefined, 'competitor must wait while the child runs')
+    finishWait()
+    assert.equal(await Promise.race([reportEntered.then(() => true), immediateCheckpoint()]), true, 'child must enter report read')
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), undefined, 'competitor must wait while the report is read')
+    finishReport()
+    assert.deepEqual(await Promise.race([running, immediateCheckpoint()]), { ok: true, value: { status: 'DONE' }, sessionID: CHILD_ID })
+    assert.equal(release.mock.callCount(), 1, 'runner must release exactly once')
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), true, 'competitor must acquire after successful completion')
+  } finally {
+    finishWait()
+    finishReport()
+    controller.abort()
+    await running
+    if (await competitor) semaphore.release()
+  }
+})
+
+test('a denied hard run creates no child and releases no slot', async (context) => {
+  const fake = createFakeApi()
+  const semaphore = createSlotSemaphore(1, async () => false)
+  const release = context.mock.method(semaphore, 'release')
+  const runner = createChildSessionRunner({ api: fake.api, semaphore, hardModel: HARD_MODEL, timeoutSeconds: 5 })
+
+  const result = await runner.run(specFor({ model: HARD_MODEL }))
+
+  assert.deepEqual(result, { ok: false, reason: 'session-error: no hard slot' })
+  assert.deepEqual(fake.calls, [])
+  assert.equal(release.mock.callCount(), 0)
+})
+
+test('a routine run leaves another caller holding its slot', async () => {
+  const fake = createFakeApi()
+  const { runner, semaphore } = createRunner(fake)
+  const competitorController = new AbortController()
+  const runnerController = new AbortController()
+  assert.equal(await semaphore.acquire('holder', 'holder-call'), true)
+  const competitor = semaphore.acquire('competitor', 'competitor-call', competitorController.signal)
+  const running = runner.run(specFor({ signal: runnerController.signal }))
+  let holderReleased = false
+
+  try {
+    assert.deepEqual(await Promise.race([running, immediateCheckpoint()]), { ok: true, value: { status: 'DONE' }, sessionID: CHILD_ID }, 'routine run must finish without waiting for a slot')
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), undefined, 'competitor must wait for the owner')
+    semaphore.release()
+    holderReleased = true
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), true, 'competitor must acquire after the owner releases')
+  } finally {
+    competitorController.abort()
+    runnerController.abort()
+    if (!holderReleased) semaphore.release()
+    assert.notEqual(await Promise.race([running, immediateCheckpoint()]), undefined, 'routine run must settle during cleanup')
+    if (await competitor) semaphore.release()
+  }
+})
+
+test('a pre-aborted hard run skips slot acquisition and child creation', async (context) => {
+  const fake = createFakeApi()
+  const semaphore = createSlotSemaphore(1, async () => true)
+  const acquire = context.mock.method(semaphore, 'acquire')
+  const runner = createChildSessionRunner({ api: fake.api, semaphore, hardModel: HARD_MODEL, timeoutSeconds: 5 })
+
+  const result = await runner.run(specFor({ model: HARD_MODEL, signal: AbortSignal.abort() }))
+
+  assert.deepEqual(result, { ok: false, reason: 'cancelled' })
+  assert.deepEqual(fake.calls, [])
+  assert.equal(acquire.mock.callCount(), 0)
+})
