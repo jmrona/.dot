@@ -349,3 +349,30 @@ test('a pre-aborted hard run skips slot acquisition and child creation', async (
   assert.deepEqual(fake.calls, [])
   assert.equal(acquire.mock.callCount(), 0)
 })
+
+test('a pre-aborted hard run leaves another caller holding its slot', async (context) => {
+  const fake = createFakeApi()
+  const semaphore = createSlotSemaphore(1, async () => true)
+  const release = context.mock.method(semaphore, 'release')
+  const runner = createChildSessionRunner({ api: fake.api, semaphore, hardModel: HARD_MODEL, timeoutSeconds: 5 })
+  const competitorController = new AbortController()
+  assert.equal(await semaphore.acquire('holder', 'holder-call'), true)
+  const competitor = semaphore.acquire('competitor', 'competitor-call', competitorController.signal)
+  let holderReleased = false
+
+  try {
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), undefined, 'competitor must initially wait for the holder')
+    const running = runner.run(specFor({ model: HARD_MODEL, signal: AbortSignal.abort() }))
+    assert.deepEqual(await Promise.race([running, immediateCheckpoint()]), { ok: false, reason: 'cancelled' })
+    assert.deepEqual(fake.calls, [])
+    assert.equal(release.mock.callCount(), 0, 'pre-aborted run must not release the holder slot')
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), undefined, 'competitor must still wait for the holder')
+    semaphore.release()
+    holderReleased = true
+    assert.equal(await Promise.race([competitor, immediateCheckpoint()]), true, 'competitor must acquire after the holder releases')
+  } finally {
+    competitorController.abort()
+    if (!holderReleased) semaphore.release()
+    if (await Promise.race([competitor, immediateCheckpoint()])) semaphore.release()
+  }
+})
