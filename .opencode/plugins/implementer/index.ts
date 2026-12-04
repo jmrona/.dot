@@ -136,17 +136,19 @@ async function runPlannedWave(
   context: ImplementWaveContext,
   directory: string,
 ) {
+  const timeoutSeconds = plan.args.childTimeoutSeconds ?? DEFAULT_CHILD_TIMEOUT_SECONDS
   const runner = createChildSessionRunner({
     api: dependencies.api,
     semaphore: dependencies.semaphore,
     hardModel: HARD_MODEL,
-    timeoutSeconds: plan.args.childTimeoutSeconds ?? DEFAULT_CHILD_TIMEOUT_SECONDS,
+    timeoutSeconds,
   })
   return runWave(plan, {
     prompts: dependencies.prompts,
     runChild: (spec) => runner.run(spec),
     runGate: dependencies.runGate,
     directory,
+    timeoutSeconds,
     rootSessionID: context.sessionID,
     signal: context.signal,
     progress: createWaveProgressRecorder(dependencies, context),

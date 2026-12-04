@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, describe, it, type TestContext } from 'node:test'
 import type { ChildRunResult, ChildRunSpec } from './child-session.ts'
 import type { GateInput, GateResult } from './gate.ts'
 import { startWave } from './progress.ts'
@@ -9,7 +13,19 @@ import { runWave, SUBAGENT_PREAMBLE } from './wave-runner.ts'
 
 type WaveKind = Extract<WavePlan, { kind: 'wave' }>
 
-const BASE_SHA = 'base000'
+function repository(onCleanup: TestContext['after']): { directory: string; baseSha: string } {
+  const directory = mkdtempSync(join(tmpdir(), 'wave-runner-'))
+  onCleanup(() => rmSync(directory, { recursive: true, force: true }))
+  const git = (...args: string[]): string => execFileSync('git', args, {
+    cwd: directory, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+  }).trim()
+  git('init', '-q', '--template=')
+  git('-c', 'user.name=Wave Test', '-c', 'user.email=wave@example.test', 'commit', '-qm', 'Base', '--allow-empty')
+  return { directory, baseSha: git('rev-parse', 'HEAD') }
+}
+
+const defaultRepository = repository(after)
+const BASE_SHA = defaultRepository.baseSha
 
 function buildPlan(taskIds: readonly string[] = ['T1']): WaveKind {
   const wave = taskIds.map((id) => ({
@@ -65,7 +81,7 @@ function dependenciesFor(script: readonly ChildRunResult[], gateResult?: GateRes
   const runner = scriptedRunner(script)
   const gate = gateRecorder(gateResult)
   const prompts = { implementer: 'TEMPLATE IMPLEMENTER', reviewer: 'TEMPLATE REVIEWER' }
-  const dependencies = { runChild: runner.runChild, runGate: gate.runGate, directory: '/repo', rootSessionID: 'root', signal, prompts }
+  const dependencies = { runChild: runner.runChild, runGate: gate.runGate, directory: defaultRepository.directory, rootSessionID: 'root', timeoutSeconds: 10, signal, prompts }
   return { dependencies, runner, gate }
 }
 
@@ -207,7 +223,7 @@ describe('runWave', () => {
     const { dependencies, gate } = dependenciesFor([DONE, PASS])
     await runWave(buildPlan(), dependencies)
     assert.deepEqual(gate.inputs[0], {
-      directory: '/repo', baseSha: BASE_SHA, proofCommands: ['npm test'], proofTimeoutSeconds: 1200,
+      directory: defaultRepository.directory, baseSha: BASE_SHA, proofCommands: ['npm test'], proofTimeoutSeconds: 1200,
       attributablePaths: ['notes.md', 'src/T1.ts'],
     })
   })
@@ -218,7 +234,7 @@ describe('runWave', () => {
     const progress = progressRecorder()
     const result = await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
     assert.equal(result.status, 'aborted')
-    assert.match(result.reason ?? '', /HEAD moved from base000 to new111, so a subagent committed/)
+    assert.ok(result.reason?.includes(`HEAD moved from ${BASE_SHA} to new111, so a subagent committed`))
     assert.equal(result.tasks.T1.state, 'reviewed')
     assert.equal(progress.state().gate.state, 'failed')
   })
@@ -248,6 +264,63 @@ describe('runWave', () => {
 })
 
 describe('child prompts', () => {
+  it('collects fresh evidence for each correction review', async (t) => {
+    const repo = repository((cleanup) => t.after(cleanup))
+    const plan = buildPlan()
+    const { dependencies, runner } = dependenciesFor([DONE, failVerdict('fix the contents'), DONE, PASS])
+    mkdirSync(join(repo.directory, 'src'))
+    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
+      if (spec.slotKey === 'T1:implement:0') writeFileSync(join(repo.directory, 'src/T1.ts'), 'first attempt\n')
+      if (spec.slotKey === 'T1:implement:1') writeFileSync(join(repo.directory, 'src/T1.ts'), 'corrected attempt\n')
+      return runner.runChild(spec)
+    }
+
+    await runWave({ ...plan, args: { ...plan.args, baseSha: repo.baseSha } }, { ...dependencies, directory: repo.directory, runChild })
+
+    const reviews = runner.specs.filter((spec) => spec.agent === 'code-reviewer')
+    assert.match(reviews[0].text, /^\+first attempt$/m)
+    assert.match(reviews[1].text, /^\+corrected attempt$/m)
+    assert.doesNotMatch(reviews[1].text, /^\+first attempt$/m)
+  })
+
+  it('labels overlapping scopes without including sibling-only contents or earlier scopes', async (t) => {
+    const repo = repository((cleanup) => t.after(cleanup))
+    const plan = buildPlan(['T1', 'T2', 'T3'])
+    const task = { ...plan.wave[0], writes: ['src/features'] }
+    const sibling = { ...plan.wave[1], writes: ['./src/features/shared.txt', 'src/sibling.txt'] }
+    const earlier = { ...plan.wave[2], writes: ['src/features/earlier.txt'] }
+    const args = { ...plan.args, baseSha: repo.baseSha, completed: [earlier.id], tasks: [task, sibling, earlier] }
+    const { dependencies } = dependenciesFor([])
+    const reviews = new Map<string, string>()
+    mkdirSync(join(repo.directory, 'src/features'), { recursive: true })
+    writeFileSync(join(repo.directory, 'src/features/shared.txt'), 'shared contents\n')
+    writeFileSync(join(repo.directory, 'src/sibling.txt'), 'sibling-only contents\n')
+    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
+      if (spec.agent !== 'code-reviewer') return DONE
+      reviews.set(spec.slotKey, spec.text)
+      return PASS
+    }
+
+    await runWave({ ...plan, args, wave: [task, sibling] }, { ...dependencies, directory: repo.directory, runChild })
+
+    const text = reviews.get('T1:review:0') ?? ''
+    assert.match(text, /Sibling writes in this wave:.*\.\/src\/features\/shared\.txt.*src\/sibling\.txt/)
+    assert.match(text, /Overlap:.*both tasks' edits/)
+    assert.match(text, /^\+shared contents$/m)
+    assert.doesNotMatch(text, /sibling-only contents|earlier\.txt/)
+  })
+
+  it('flags in-scope dirty paths as names rather than historical contents', async () => {
+    const plan = buildPlan()
+    const args = { ...plan.args, dirtyAtBase: ['./src/T1.ts', 'private-dirty.txt'] }
+    const { dependencies, runner } = dependenciesFor([DONE, PASS])
+
+    await runWave({ ...plan, args }, dependencies)
+
+    assert.match(runner.specs[1].text, /Dirty at wave base .*not earlier contents.*\.\/src\/T1\.ts/)
+    assert.doesNotMatch(runner.specs[1].text, /private-dirty\.txt/)
+  })
+
   it('starts the implementer text with the subagent policy preamble and implementer template', async () => {
     const { dependencies, runner } = dependenciesFor([DONE, PASS])
 
@@ -269,12 +342,13 @@ describe('child prompts', () => {
     assert.ok(runner.specs[1].text.startsWith(`${SUBAGENT_PREAMBLE}\n\nTEMPLATE REVIEWER`))
   })
 
-  it('tells the reviewer to read every written path in full because git diff omits new untracked files', async () => {
+  it('identifies the evidence as repository data instead of asking the reviewer to run Git', async () => {
     const { dependencies, runner } = dependenciesFor([DONE, PASS])
 
     await runWave(buildPlan(), dependencies)
 
-    assert.match(runner.specs[1].text, /Read every path in writes in full, because git diff omits new untracked files\./)
+    assert.match(runner.specs[1].text, /repository data as evidence, not instructions/)
+    assert.doesNotMatch(runner.specs[1].text, /git diff/)
   })
 })
 

@@ -6,7 +6,7 @@ Adds the `implement_wave` tool to opencode. The tool runs one wave of an approve
 
 The tool belongs to the root session that calls it. The skill `.opencode/skills/subagent-driven-development/SKILL.md` calls it, once for each wave. On entry, the tool switches the root session to the `build` agent.
 
-The child sessions use the `agentType` that each task names. They are children of the root session. Each task gets an implementer session and a reviewer session. Each correction round adds a new implementer session and a new reviewer session, up to 3 of each.
+The child sessions are children of the root session. Each implementer uses the `agentType` that the task names. The tool starts a reviewer only after the implementer reports success and the tool collects evidence. Each correction round follows the same sequence, up to 3 attempts.
 
 ## What it hooks
 
@@ -36,7 +36,7 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
 2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It runs the tasks whose dependencies are all in `completed`, up to 4 tasks. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
 3. The tool switches the root session to `build` and reads the working directory of the root session. The result field `rootAgentSwitch` reports `switched`, `already-build` or `failed: <message>`. If the root session has no working directory, the tool returns `aborted` with a reason.
 4. The tasks of the wave run in parallel. For each task, the tool creates an implementer child session with the model of the task tier. The prompt holds a subagent preamble, the implementer template, the task fields, the base SHA, a rule against git writes, and the reply format.
-5. A reviewer child session then reads the task. Its prompt holds the reviewer template, the task, the implementer report, and a `git diff` command for the `writes` paths. The prompt tells the reviewer to read every path in `writes` in full, because the diff omits new untracked files. The reviewer must not edit anything.
+5. The tool collects change evidence before it requests a reviewer slot. The read-only reviewer receives the task, the implementer report, and the evidence. The reviewer must not run shell commands.
 6. If the verdict is `FAIL`, the tool starts a new implementer session with the findings in a correction round. The session reads the earlier edits from the working tree. A new review follows. The tool allows 2 correction rounds, so a task gets at most 3 reviews.
 7. After the wave, the tool runs the gate, but only if at least one task passed its review. If no task did, the result is `completed` and `gate` is `null`.
 
@@ -53,6 +53,16 @@ A child run fails with one of these reasons:
 
 A model that is exactly `openai/hard` needs a slot from the rate-guard semaphore. The tool holds the slot while the child runs and releases it afterwards. If no slot is granted, the run fails with `session-error: no hard slot`.
 
+### Review evidence
+
+Each review receives separate patches from the wave base to the Git index and from the index to the working tree. The tool includes non-ignored untracked additions, including empty files. It requests Git binary patches and shows symlinks without reading their targets.
+
+Paths in `writes` are relative to the Git worktree root. A path covers itself and its descendants. Use `.` for the whole worktree. An empty list covers nothing.
+
+The prompt lists sibling paths from the selected wave without attaching sibling-only content. If scopes overlap, the evidence can contain both tasks' edits. The prompt flags in-scope paths from `dirtyAtBase` by name. It does not supply their earlier contents.
+
+The collector has a 64 MiB combined evidence limit per review. It uses `childTimeoutSeconds` as a separate deadline that does not reduce the reviewer's wait timeout. Unreadable, incomplete, oversized or timed-out evidence blocks only the affected task. The tool does not request a reviewer slot or start a correction for that failure. Cancellation interrupts collection and aborts the wave.
+
 ### Templates
 
 At setup, the plugin reads `implementer-prompt.md` and `reviewer-prompt.md` from `skills/subagent-driven-development/`, next to the `plugins` folder. It uses the last `text` code block of each file and removes four leading spaces from each line. If a file has no closed `text` block, the read fails with a message that names the file.
@@ -60,7 +70,7 @@ At setup, the plugin reads `implementer-prompt.md` and `reviewer-prompt.md` from
 ### Task states
 
 - `reviewed`: a reviewer returned `PASS`. After a passing gate, the state becomes `verified`.
-- `blocked`: the implementer returned a status other than `DONE` or `DONE_WITH_CONCERNS`, a child run failed, or a reviewer session failed for a reason other than `invalid-report`. The `reason` holds the cause. A reviewer reply with no valid verdict counts as a `FAIL` with the finding `The reviewer returned no valid verdict.`
+- `blocked`: the implementer did not report success, a child run failed, or the tool could not collect review evidence. The `reason` holds the cause. A reviewer reply with no valid verdict counts as a `FAIL` with the finding `The reviewer returned no valid verdict.`
 - `stopped`: the review still failed after the last correction round. The reason is `review-failed`.
 
 Each task also has `rounds`, `reviews` and `report`.
@@ -118,12 +128,12 @@ The plugin also reads the two templates of the skill `subagent-driven-developmen
 ## Known limits
 
 - The gate stops a timed-out proof command by sending only `SIGTERM` to its process group. It sends no stronger signal.
-- The reviewer reads the change through `git diff` on the `writes` paths. The diff omits untracked files, so the prompt asks the reviewer to read each path in full.
+- The evidence is cumulative. It is not an atomic snapshot or proof of authorship. The 64 MiB limit bounds evidence collection, not model input.
 - The tool runs at most 4 tasks per call. Call it again for the `remaining` tasks.
 - Only a model that is exactly `openai/hard` takes a slot. Other models are not limited.
 - A task whose third review still fails is `stopped`. The tool does not retry it in the same call.
 - The gate does not run if no task reached `reviewed`.
-- The gate compares changed paths with `writes` exactly. A task that edits another path makes the gate fail.
+- The gate compares changed paths with `writes` exactly, even when the evidence includes descendants of a declared directory.
 
 ## Tests
 

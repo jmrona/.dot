@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { after, test } from 'node:test'
+import { after, test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import implementerPlugin, {
@@ -54,7 +55,7 @@ function validInput(overrides: Record<string, unknown> = {}): Record<string, unk
     acceptance: ['works'], tier: 'standard', agentType: 'implementer',
   }
   return {
-    baseSha: 'base000', dirtyAtBase: [], models: { standard: 'openai/routine' },
+    baseSha: defaultRepository.baseSha, dirtyAtBase: [], models: { standard: 'openai/routine' },
     proofCommands: ['npm test'],
     completed: [], stopped: [], tasks: [task], ...overrides,
   }
@@ -74,7 +75,7 @@ function createFakeApi(options: FakeApiOptions = {}) {
     session: {
       get: async (input) => {
         await record('session.get', input)
-        const directory = options.directory === undefined ? '/repo' : options.directory
+        const directory = options.directory === undefined ? defaultRepository.directory : options.directory
         return directory === null ? { id: input.sessionID } : { id: input.sessionID, location: { directory } }
       },
       switchAgent: (input) => record('session.switchAgent', input),
@@ -163,6 +164,164 @@ async function runWaveToResult(options: FakeApiOptions, agent = 'build', input: 
   return { ...fixture, output, result: JSON.parse(output.output) }
 }
 
+function gitFixture(onCleanup: TestContext['after']): { directory: string; baseSha: string; git: (...args: string[]) => string } {
+  const directory = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'implementer-wave-'))
+  onCleanup(() => rmSync(directory, { recursive: true, force: true }))
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: directory, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }).trim()
+  git('init', '-q', '--template=')
+  mkdirSync(join(directory, 'src'))
+  writeFileSync(join(directory, 'src/T1.ts'), 'export const original = true\n')
+  git('add', 'src/T1.ts')
+  git('-c', 'user.name=Wave Test', '-c', 'user.email=wave@example.test', 'commit', '-qm', 'Base')
+  return { directory, baseSha: git('rev-parse', 'HEAD'), git }
+}
+
+const defaultRepository = gitFixture(after)
+
+test('executeImplementWave supplies the changed contents to the reviewer', async (t) => {
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  writeFileSync(join(directory, 'src/T1.ts'), 'export const actualChange = 12345\n')
+  const { calls } = await runWaveToResult({ directory, replies: [DONE_REPLY, PASS_REPLY] }, 'build', validInput({ baseSha }))
+  const reviewerPrompt = calls.filter((call) => call.method === 'session.prompt')[1]?.args as { text: string }
+
+  assert.match(reviewerPrompt.text, /^\+export const actualChange = 12345$/m)
+})
+
+function semaphoreCalls(dependencies: ImplementWaveDependencies): string[] {
+  const calls: string[] = []
+  const { semaphore } = dependencies
+  const acquire = semaphore.acquire
+  semaphore.acquire = (sessionID, callID, signal) => {
+    calls.push(callID)
+    return acquire(sessionID, callID, signal)
+  }
+  return calls
+}
+
+function twoTaskInput(baseSha: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const [first] = validInput().tasks as { writes: string[] }[]
+  return validInput({
+    baseSha,
+    tasks: [first, { ...first, id: 'T2', writes: ['src/T2.ts'] }],
+    ...overrides,
+  })
+}
+
+test('blocks the task whose combined evidence exceeds 64 MiB without taking a slot', async (t) => {
+  const { directory, git, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const largeText = `${'x'.repeat(1023)}\n`.repeat(33 * 1024)
+  writeFileSync(join(directory, 'src/staged.ts'), largeText)
+  git('add', 'src/staged.ts')
+  writeFileSync(join(directory, 'src/T1.ts'), largeText)
+  const input = twoTaskInput(baseSha)
+  const [first] = input.tasks as { writes: string[] }[]
+  first.writes.push('src/staged.ts')
+  const { dependencies, calls } = createDependencies({ directory, replies: [DONE_REPLY, DONE_REPLY, PASS_REPLY] })
+  const slotCalls = semaphoreCalls(dependencies)
+
+  const output = await executeImplementWave(dependencies, input, rootContext()).catch(() => null)
+  const result = output && JSON.parse(output.output)
+
+  assert.equal(result?.tasks.T1.state, 'blocked')
+  assert.match(result.tasks.T1.reason, /64 MiB/)
+  assert.equal(result.tasks.T2.state, 'verified')
+  assert.deepEqual(slotCalls, ['T2:review:0'])
+  assert.equal(calls.filter((call) => call.method === 'session.create').length, 3)
+})
+
+function delayGit(t: TestContext, matches: readonly string[], milliseconds: number): { started: string; finished: string } {
+  const directory = mkdtempSync(join(tmpdir(), 'review-git-boundary-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const git = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', cwd: directory }).trim()
+  const started = join(directory, 'started')
+  const finished = join(directory, 'finished')
+  const launcher = join(directory, 'git')
+  writeFileSync(launcher, `#!${process.execPath}
+const fs = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const delay = args.includes('src/T1.ts') && ${JSON.stringify(matches)}.some((flag) => args.includes(flag))
+function run() {
+  if (delay) fs.appendFileSync(${JSON.stringify(finished)}, 'finished\\n')
+  const result = spawnSync(${JSON.stringify(git)}, args, { stdio: 'inherit' })
+  process.exit(result.status ?? 2)
+}
+if (delay) {
+  fs.appendFileSync(${JSON.stringify(started)}, 'started\\n')
+  setTimeout(run, ${milliseconds})
+} else {
+  run()
+}
+`, { mode: 0o700 })
+  const path = process.env.PATH
+  process.env.PATH = `${directory}:${path}`
+  t.after(() => { process.env.PATH = path })
+  return { started, finished }
+}
+
+test('blocks only the task that exceeds the total collection deadline', async (t) => {
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  delayGit(t, ['--cached'], 650)
+  const { dependencies, calls } = createDependencies({ directory, replies: [DONE_REPLY, DONE_REPLY, PASS_REPLY, PASS_REPLY] })
+  const slotCalls = semaphoreCalls(dependencies)
+
+  const output = await executeImplementWave(dependencies, twoTaskInput(baseSha, { childTimeoutSeconds: 1 }), rootContext())
+  const { tasks } = JSON.parse(output.output)
+
+  assert.equal(tasks.T1.state, 'blocked')
+  assert.match(tasks.T1.reason, /Review evidence.*timed out.*1 second/i)
+  assert.equal(tasks.T2.state, 'verified')
+  assert.deepEqual(slotCalls, ['T2:review:0'])
+  assert.equal(calls.filter((call) => call.method === 'session.create').length, 3)
+})
+
+test('interrupts active Git collection on cancellation without queuing a review', async (t) => {
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const marker = delayGit(t, ['--cached'], 750)
+  const controller = new AbortController()
+  const { dependencies } = createDependencies({ directory, replies: [DONE_REPLY] })
+  const slotCalls = semaphoreCalls(dependencies)
+  const running = executeImplementWave(dependencies, validInput({ baseSha }), { ...rootContext(), signal: controller.signal })
+  for (let attempt = 0; !existsSync(marker.started) && attempt < 100; attempt += 1) await sleep(10)
+  assert.ok(existsSync(marker.started), 'Git must begin collecting before cancellation')
+
+  controller.abort()
+  const result = JSON.parse((await running).output)
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.reason, 'cancelled')
+  assert.equal(existsSync(marker.finished), false)
+  assert.deepEqual(slotCalls, [])
+})
+
+test('cancels a reviewer waiting for a hard slot without dispatching it', async () => {
+  const { dependencies, calls } = createDependencies({ replies: [DONE_REPLY] })
+  const { semaphore } = dependencies
+  semaphore.setLimit(1)
+  assert.equal(await semaphore.acquire('other', 'occupied'), true)
+  const controller = new AbortController()
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const acquire = semaphore.acquire
+  semaphore.acquire = (...args) => {
+    const waiting = acquire(...args)
+    if (args[1] === 'T1:review:0') resolve()
+    return waiting
+  }
+  try {
+    const wave = executeImplementWave(dependencies, validInput(), { ...rootContext(), signal: controller.signal })
+    await promise
+    controller.abort()
+    const result = JSON.parse((await wave).output)
+
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.reason, 'cancelled')
+    assert.equal(calls.filter((call) => call.method === 'session.create').length, 1)
+  } finally {
+    semaphore.release()
+  }
+})
+
 test('executeImplementWave returns invalid-args with the problem for invalid input', async () => {
   const { output, result, calls } = await runWaveToResult({}, 'build', { baseSha: 5 })
 
@@ -221,9 +380,10 @@ test('executeImplementWave aborts with an actionable reason when the root sessio
 })
 
 test('executeImplementWave runs the gate in the directory of the root session', async () => {
-  const { gateInputs } = await runWaveToResult({ replies: [DONE_REPLY, PASS_REPLY], directory: '/work/tree' })
+  const directory = join(defaultRepository.directory, 'src')
+  const { gateInputs } = await runWaveToResult({ replies: [DONE_REPLY, PASS_REPLY], directory })
 
-  assert.equal(gateInputs[0].directory, '/work/tree')
+  assert.equal(gateInputs[0].directory, directory)
 })
 
 test('executeImplementWave completes a full wave with a verified task', async () => {
