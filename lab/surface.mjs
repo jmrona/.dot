@@ -4,6 +4,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const EXCLUDED_ROOT_DIRECTORY = 'tests'
+// Keep this list equal to MOD_EXCLUDES in promote/managed-paths.mjs. A test checks it.
+export const MOD_EXCLUDES = ['/.claude-plugin/types', '/tsconfig.json']
 const UPDATE_REMEDIATION =
   'Review the list above. If every change is expected, run: node lab/surface.mjs update'
 
@@ -81,9 +83,18 @@ function sumAlwaysLoadedWords(entries) {
     .reduce((total, entry) => total + entry.words, 0)
 }
 
+// Promote never copies these generated files of a mod, so they are not part of the surface either.
+export function isExcludedModPath(relativePath) {
+  const match = relativePath.match(/^mods\/[^/]+(\/.*)$/)
+  if (!match) return false
+  const inModPath = match[1]
+  return MOD_EXCLUDES.some((exclude) => inModPath === exclude || inModPath.startsWith(`${exclude}/`))
+}
+
 export function readSurface(harnessDir) {
   const relativePaths = listEntries(harnessDir)
     .map((filePath) => path.relative(harnessDir, filePath).split(path.sep).join('/'))
+    .filter((relativePath) => !isExcludedModPath(relativePath))
     .sort()
   const entries = {}
   for (const relativePath of relativePaths) {

@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { diffSurface, readSurface } from './surface.mjs'
+import { MOD_EXCLUDES as PROMOTE_MOD_EXCLUDES } from './promote/managed-paths.mjs'
+import { diffSurface, isExcludedModPath, MOD_EXCLUDES, readSurface } from './surface.mjs'
 
 const surfaceScript = path.join(import.meta.dirname, 'surface.mjs')
 
@@ -358,4 +359,30 @@ test('alwaysLoadedWordsDelta falls when a rule gains paths frontmatter', () => {
     '---\npaths:\n  - "**/*.ts"\n---\n# Style\n\nwrite plain code\n',
   )
   assert.equal(diffSurface(before, readSurface(harnessDir)).alwaysLoadedWordsDelta, -5)
+})
+
+test('readSurface leaves out the generated mod files that promote never copies', () => {
+  const harnessDir = makeHarness()
+  writeFile(path.join(harnessDir, 'mods/waves/hooks/index.ts'), 'export {}\n')
+  writeFile(path.join(harnessDir, 'mods/waves/tsconfig.json'), '{}\n')
+  writeFile(path.join(harnessDir, 'mods/waves/.claude-plugin/plugin.json'), '{}\n')
+  writeFile(path.join(harnessDir, 'mods/waves/.claude-plugin/types/.gitignore'), '*\n')
+  writeFile(path.join(harnessDir, 'mods/waves/.claude-plugin/types/claude-code/index.d.ts'), 'export {}\n')
+
+  const paths = Object.keys(readSurface(harnessDir).entries).filter((relativePath) => relativePath.startsWith('mods/'))
+
+  assert.deepEqual(paths, ['mods/waves/.claude-plugin/plugin.json', 'mods/waves/hooks/index.ts'])
+})
+
+test('isExcludedModPath matches only the excluded paths directly inside a mod', () => {
+  assert.equal(isExcludedModPath('mods/waves/tsconfig.json'), true)
+  assert.equal(isExcludedModPath('mods/waves/.claude-plugin/types/claude-code/index.d.ts'), true)
+  assert.equal(isExcludedModPath('mods/waves/.claude-plugin/typescript.json'), false)
+  assert.equal(isExcludedModPath('mods/waves/hooks/tsconfig.json'), false)
+  assert.equal(isExcludedModPath('tsconfig.json'), false)
+  assert.equal(isExcludedModPath('skills/x/tsconfig.json'), false)
+})
+
+test('surface leaves out the same mod paths that promote never copies', () => {
+  assert.deepEqual(MOD_EXCLUDES, PROMOTE_MOD_EXCLUDES)
 })

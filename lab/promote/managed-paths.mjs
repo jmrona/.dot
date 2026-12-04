@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const MOD_EXCLUDES = ['/.claude-plugin/types', '/tsconfig.json']
+export const MOD_EXCLUDES = ['/.claude-plugin/types', '/tsconfig.json']
 
 const PLUGIN_EXCLUDES = ['/status.json', '/config.json']
 
