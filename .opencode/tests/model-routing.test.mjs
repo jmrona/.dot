@@ -55,7 +55,7 @@ function lastWildcardEffect(rules, action) {
     .at(-1)?.effect
 }
 
-test('routes every configured agent through the central routine, easy or hard alias', () => {
+test('routes every configured agent through a central alias', () => {
   const expectedModels = {
     'architect-reviewer': 'openai/hard',
     'qa-expert': 'openai/hard',
@@ -64,6 +64,7 @@ test('routes every configured agent through the central routine, easy or hard al
     translator: 'openai/easy',
     'stack-planner': 'openai/hard',
     'code-reviewer': 'openai/hard',
+    'final-reviewer': 'openai/review',
     'complex-worker': 'openai/hard',
     utility: 'openai/routine',
   }
@@ -73,8 +74,18 @@ test('routes every configured agent through the central routine, easy or hard al
   }
 })
 
+test('sets low text verbosity only on agents whose output the parent reads', () => {
+  for (const name of ['stack-specialist', 'complex-worker', 'code-reviewer', 'final-reviewer']) {
+    assert.match(frontmatter(agent(name)), /^textVerbosity: low$/m, `${name} answers the parent tersely`)
+  }
+  for (const name of ['coach', 'translator', 'utility', 'stack-planner', 'architect-reviewer', 'qa-expert']) {
+    assert.doesNotMatch(frontmatter(agent(name)), /^textVerbosity:/m, `${name} keeps the default verbosity`)
+  }
+  assert.match(read('rules/common/model-routing.md'), /`textVerbosity: low`/)
+})
+
 test('keeps committee reviewers visible and read-only without nested delegation', () => {
-  for (const name of ['architect-reviewer', 'qa-expert', 'stack-planner', 'code-reviewer']) {
+  for (const name of ['architect-reviewer', 'qa-expert', 'stack-planner', 'code-reviewer', 'final-reviewer']) {
     const metadata = frontmatter(agent(name))
     assert.match(metadata, /^mode: subagent$/m)
     assert.match(metadata, /^hidden: false$/m)
@@ -184,11 +195,11 @@ test('pins built-in agents and preserves the title system prompt', () => {
     'Generate a one-line session title as [context]: sentence. Keep plain text only: no Markdown, no quotation marks, no trailing punctuation. Do not invent details. Do not include secrets, credentials, personal data, or email addresses. Keep it concise and factual.'
 
   assert.deepEqual(config.agents, {
-    build: { model: 'openai/routine' },
+    build: { model: 'openai/lead' },
     general: { model: 'openai/easy' },
-    explore: { model: 'openai/routine' },
-    plan: { model: 'openai/hard' },
-    title: { model: 'openai/easy', system: titlePrompt },
+    explore: { model: 'openai/easy' },
+    plan: { model: 'openai/deep' },
+    title: { model: 'openai/routine', system: titlePrompt },
   })
   assert.equal(config.agent, undefined)
 })
@@ -236,15 +247,17 @@ test('pins existing utility commands to routine child runs without rewriting the
 test('defines actionable automatic routing, escalation, and nesting policy', () => {
   const policy = read('rules/common/model-routing.md')
 
-  assert.match(policy, /root routine coordinator/i)
-  assert.match(policy, /coordinator runs on `routine`/i)
+  assert.match(policy, /root coordinator is the `build` agent on `openai\/lead`/i)
+  assert.match(policy, /coordinator runs on `lead`/i)
   assert.match(policy, /substantive planning[\s\S]*stack-planner[\s\S]*openai\/hard/i)
   assert.match(policy, /independent reviews[\s\S]*openai\/hard/i)
   assert.match(policy, /bounded implementation[\s\S]*openai\/easy/i)
   assert.match(policy, /complex-worker[\s\S]*openai\/hard/i)
   assert.match(policy, /utility[\s\S]*openai\/routine/i)
-  assert.match(policy, /discovery or utility task stays pinned to `openai\/routine`/i)
-  assert.match(policy, /Use only `openai\/routine`, `openai\/easy` and `openai\/hard`/)
+  assert.match(policy, /utility task stays pinned to `openai\/routine`/i)
+  assert.match(policy, /`explore` agent runs on `openai\/easy`/)
+  assert.match(policy, /Use only `openai\/routine`, `openai\/easy`, `openai\/lead`, `openai\/hard`, `openai\/review` and `openai\/deep`/)
+  assert.match(policy, /final feature-level review[\s\S]*final-reviewer[\s\S]*openai\/review/i)
   assert.match(policy, /reasoning effort comes only from the alias definition/i)
   assert.doesNotMatch(policy, /routine investigation/i)
   assert.match(policy, /NEEDS_CONTEXT/)

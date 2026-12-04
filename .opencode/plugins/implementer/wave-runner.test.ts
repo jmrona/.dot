@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it, type TestContext } from 'node:test'
 import type { ChildRunResult, ChildRunSpec } from './child-session.ts'
-import type { GateInput, GateResult } from './gate.ts'
+import type { ChecksInput, GateCommandResult, GateInput, GateResult } from './gate.ts'
 import { startWave } from './progress.ts'
 import type { ProgressRecorder, WaveProgress } from './progress.ts'
 import type { WavePlan } from './wave-plan.ts'
@@ -397,5 +397,99 @@ describe('runWave progress', () => {
     const runGate = async (): Promise<GateResult> => { throw new Error('gate exploded') }
     await assert.rejects(runWave(buildPlan(), { ...dependencies, runGate, progress: progress.recorder }), /gate exploded/)
     assert.equal(progress.removals(), 1)
+  })
+})
+
+function checkResults(...exitCodes: Array<number | null>): GateCommandResult[] {
+  return exitCodes.map((exitCode, index) => ({ command: `check-${index}`, exitCode, outputTail: `output ${index}` }))
+}
+
+function scriptedChecks(script: readonly GateCommandResult[][]) {
+  const inputs: ChecksInput[] = []
+  const queue = [...script]
+  const runChecks = async (input: ChecksInput): Promise<readonly GateCommandResult[]> => {
+    inputs.push(input)
+    return queue.shift() ?? []
+  }
+  return { inputs, runChecks }
+}
+
+function planWithChecks(checks: readonly string[] = ['node --test tests/T1.test.mjs']): WaveKind {
+  const plan = buildPlan()
+  const task = { ...plan.wave[0], checks }
+  return { ...plan, args: { ...plan.args, tasks: [task] }, wave: [task] }
+}
+
+describe('runWave task checks', () => {
+  it('runs the checks after the implementer and before the reviewer', async () => {
+    const checks = scriptedChecks([checkResults(0)])
+    const { dependencies, runner } = dependenciesFor([DONE, PASS])
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+    assert.equal(result.tasks.T1.state, 'verified')
+    assert.deepEqual(checks.inputs, [{ directory: dependencies.directory, commands: ['node --test tests/T1.test.mjs'], timeoutSeconds: 600 }])
+    assert.deepEqual(runner.specs.map(({ agent }) => agent), ['implementer', 'code-reviewer'])
+    assert.deepEqual(result.tasks.T1.checks, [{ passed: true, commands: checkResults(0) }])
+  })
+
+  it('sends a failed check back to the implementer without a review', async () => {
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+    const { dependencies, runner } = dependenciesFor([DONE, DONE, PASS])
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+    assert.equal(result.tasks.T1.state, 'verified')
+    assert.equal(result.tasks.T1.rounds, 1)
+    assert.equal(result.tasks.T1.reviews.length, 1)
+    assert.deepEqual(runner.specs.map(({ agent }) => agent), ['implementer', 'implementer', 'code-reviewer'])
+    const correction = runner.specs[1].text
+    assert.match(correction, /The task checks failed after the earlier attempt/)
+    assert.match(correction, /The check `check-0` exited with 1\. Last lines of output:\noutput 0/)
+    assert.doesNotMatch(correction, /A reviewer rejected/)
+  })
+
+  it('stops a task whose checks still fail after the last correction round', async () => {
+    const checks = scriptedChecks([checkResults(1), checkResults(1), checkResults(null)])
+    const { dependencies, runner, gate } = dependenciesFor([DONE, DONE, DONE])
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+    assert.equal(result.tasks.T1.state, 'stopped')
+    assert.equal(result.tasks.T1.reason, 'checks-failed')
+    assert.equal(result.tasks.T1.rounds, 2)
+    assert.equal(result.tasks.T1.reviews.length, 0)
+    assert.equal(runner.specs.length, 3)
+    assert.equal(gate.inputs.length, 0)
+  })
+
+  it('tells the implementer which checks will run', async () => {
+    const checks = scriptedChecks([checkResults(0)])
+    const { dependencies, runner } = dependenciesFor([DONE, PASS])
+    await runWave(planWithChecks(['npm run lint', 'npm test']), { ...dependencies, runChecks: checks.runChecks })
+    assert.match(runner.specs[0].text, /Checks: after you report, the tool runs these commands in order[^\n]*\n- npm run lint\n- npm test/)
+  })
+
+  it('runs no checks and adds no checks field for a task without checks', async () => {
+    const checks = scriptedChecks([])
+    const { dependencies } = dependenciesFor([DONE, PASS])
+    const result = await runWave(buildPlan(), { ...dependencies, runChecks: checks.runChecks })
+    assert.equal(checks.inputs.length, 0)
+    assert.equal('checks' in result.tasks.T1, false)
+  })
+
+  it('uses the given check timeout', async () => {
+    const checks = scriptedChecks([checkResults(0)])
+    const { dependencies } = dependenciesFor([DONE, PASS])
+    const plan = planWithChecks()
+    await runWave({ ...plan, args: { ...plan.args, checkTimeoutSeconds: 30 } }, { ...dependencies, runChecks: checks.runChecks })
+    assert.equal(checks.inputs[0].timeoutSeconds, 30)
+  })
+})
+
+describe('runWave review tier', () => {
+  it('reviews on the model of the given review tier', async () => {
+    const plan = buildPlan()
+    const args = { ...plan.args, models: { standard: 'model-a', review: 'openai/review' }, reviewTier: 'review' }
+    const { dependencies, runner } = dependenciesFor([DONE, PASS])
+    await runWave({ ...plan, args }, dependencies)
+    assert.deepEqual(runner.specs.map(({ agent, model }) => ({ agent, model })), [
+      { agent: 'implementer', model: 'model-a' },
+      { agent: 'code-reviewer', model: 'openai/review' },
+    ])
   })
 })

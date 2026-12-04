@@ -2,7 +2,7 @@
 
 ## Scope
 
-This file governs the user-facing prose that you write: documentation, READMEs, tickets, review findings, commit messages, and conversation replies. Text inside code is out of scope here, and this does not narrow the reach of `./language.md` over identifiers and comments. See `./language.md` for the spelling, emoji, dash, and inclusive-terminology conventions. These rules bind only the prose that you write. Existing text around your edits follows the consistency rule in `./coding-style.md`, so this file licenses no restyling of stable documents.
+This file governs the persistent prose that you write: documentation, READMEs, tickets, review findings, and commit messages. Conversation replies are out of scope: explain your reasoning there as fully as the question needs. Text inside code is out of scope here, and this does not narrow the reach of `./language.md` over identifiers and comments. See `./language.md` for the spelling, emoji, dash, and inclusive-terminology conventions. These rules bind only the prose that you write. Existing text around your edits follows the consistency rule in `./coding-style.md`, so this file licenses no restyling of stable documents.
 
 ## Verbatim Material
 

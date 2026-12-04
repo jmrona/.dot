@@ -1,21 +1,25 @@
 import type { ChildRunResult, ChildRunSpec } from './child-session.ts'
-import type { GateInput, GateResult } from './gate.ts'
+import type { ChecksInput, GateCommandResult, GateInput, GateResult } from './gate.ts'
+import { runChecks as runChecksInShell } from './gate.ts'
 import type { ProgressPhase, ProgressRecorder, StepKey } from './progress.ts'
 import { attachSession, finishGate, finishStep, startGate, startStep } from './progress.ts'
 import { collectReviewEvidence, isWithinEvidenceScope, normaliseEvidencePath } from './review-evidence.ts'
 import type { WaveArgs, WavePlan, WaveTask } from './wave-plan.ts'
 
 export const DEFAULT_PROOF_TIMEOUT_SECONDS = 1200
+export const DEFAULT_CHECK_TIMEOUT_SECONDS = 600
+export const DEFAULT_REVIEW_MODEL = 'openai/hard'
 export const MAX_CORRECTION_ROUNDS = 2
 export const SUBAGENT_PREAMBLE =
   'You are a subagent dispatched by the implement_wave tool. The user has already approved the design and this task, so the Subagent Exemption of the skills policy applies. Do not run brainstorming, the design router or any other workflow skill, and do not ask the user anything, because nobody can answer. The Task section below gives the value of every bracketed placeholder in the instructions. Do the task and report in the required format.'
 export const IMPLEMENTER_FIELDS = ['status', 'summary', 'tddEvidence', 'concerns', 'environmentFailures'] as const
 export const REVIEWER_FIELDS = ['verdict', 'findings'] as const
 export interface ReviewVerdict { readonly verdict: 'PASS' | 'FAIL'; readonly findings: readonly string[] }
-export interface TaskOutcome { readonly state: 'verified' | 'reviewed' | 'blocked' | 'stopped'; readonly rounds: number; readonly reviews: readonly ReviewVerdict[]; readonly report: Readonly<Record<string, unknown>> | null; readonly reason?: string }
+export interface CheckRun { readonly passed: boolean; readonly commands: readonly GateCommandResult[] }
+export interface TaskOutcome { readonly state: 'verified' | 'reviewed' | 'blocked' | 'stopped'; readonly rounds: number; readonly reviews: readonly ReviewVerdict[]; readonly report: Readonly<Record<string, unknown>> | null; readonly reason?: string; readonly checks?: readonly CheckRun[] }
 export interface WaveResult { readonly status: 'completed' | 'gate-failed' | 'aborted'; readonly wave: readonly string[]; readonly tasks: Readonly<Record<string, TaskOutcome>>; readonly gate: GateResult | null; readonly held: readonly string[]; readonly remaining: readonly string[]; readonly reason?: string }
 export interface PromptTemplates { readonly implementer: string; readonly reviewer: string }
-export interface WaveRunnerDependencies { readonly prompts: PromptTemplates; readonly runChild: (spec: ChildRunSpec) => Promise<ChildRunResult>; readonly runGate: (input: GateInput) => Promise<GateResult>; readonly directory: string; readonly rootSessionID: string; readonly timeoutSeconds: number; readonly signal?: AbortSignal; readonly progress?: ProgressRecorder }
+export interface WaveRunnerDependencies { readonly prompts: PromptTemplates; readonly runChild: (spec: ChildRunSpec) => Promise<ChildRunResult>; readonly runGate: (input: GateInput) => Promise<GateResult>; readonly runChecks?: (input: ChecksInput) => Promise<readonly GateCommandResult[]>; readonly directory: string; readonly rootSessionID: string; readonly timeoutSeconds: number; readonly signal?: AbortSignal; readonly progress?: ProgressRecorder }
 
 type WaveKind = Extract<WavePlan, { kind: 'wave' }>
 type Report = Readonly<Record<string, unknown>>
@@ -42,16 +46,30 @@ function bulletList(items: readonly string[]): string {
   return items.map((item) => `- ${item}`).join('\n')
 }
 
-function correctionSections(findings: readonly string[]): string[] {
-  if (findings.length === 0) return []
+type FindingSource = 'review' | 'checks'
+
+interface Correction { readonly source: FindingSource; readonly findings: readonly string[] }
+
+const NO_CORRECTION: Correction = { source: 'review', findings: [] }
+
+const CORRECTION_LEAD: Readonly<Record<FindingSource, string>> = {
+  review: 'A reviewer rejected the earlier attempt. Your earlier edits are still in the working tree. Fix these findings and keep the rest.',
+  checks: 'The task checks failed after the earlier attempt. Your earlier edits are still in the working tree. Make the checks pass and keep the rest.',
+}
+
+function correctionSections(correction: Correction): string[] {
+  if (correction.findings.length === 0) return []
+  return ['## Correction round', CORRECTION_LEAD[correction.source], bulletList(correction.findings)]
+}
+
+function checksSections(task: WaveTask): string[] {
+  if (!task.checks?.length) return []
   return [
-    '## Correction round',
-    'A reviewer rejected the earlier attempt. Your earlier edits are still in the working tree. Fix these findings and keep the rest.',
-    bulletList(findings),
+    `Checks: after you report, the tool runs these commands in order and sends the task back to you if one fails. Run them yourself before you report.\n${bulletList(task.checks)}`,
   ]
 }
 
-function buildImplementPrompt(args: WaveArgs, prompts: PromptTemplates, task: WaveTask, findings: readonly string[]): string {
+function buildImplementPrompt(args: WaveArgs, prompts: PromptTemplates, task: WaveTask, correction: Correction): string {
   return [
     SUBAGENT_PREAMBLE,
     prompts.implementer,
@@ -61,8 +79,9 @@ function buildImplementPrompt(args: WaveArgs, prompts: PromptTemplates, task: Wa
     `Brief:\n${task.brief}`,
     `Writes: ${task.writes.join(', ')}`,
     `Acceptance criteria:\n${bulletList(task.acceptance)}`,
+    ...checksSections(task),
     `Base SHA: ${args.baseSha}`,
-    ...correctionSections(findings),
+    ...correctionSections(correction),
     GIT_RULE,
     IMPLEMENTER_REPLY_INSTRUCTION,
   ].join('\n\n')
@@ -122,12 +141,16 @@ async function recordStepEnd(context: RunContext, key: StepKey, isFailure: boole
   await context.dependencies.progress?.update((current) => finishStep(current, key, state, Date.now()))
 }
 
+function reviewModelOf(args: WaveArgs): string {
+  return args.reviewTier === undefined ? DEFAULT_REVIEW_MODEL : args.models[args.reviewTier]
+}
+
 function childSpec(context: RunContext, task: WaveTask, text: string, requiredFields: readonly string[], slotKey: string, key: StepKey): ChildRunSpec {
   const progress = context.dependencies.progress
   return {
     parentID: context.dependencies.rootSessionID,
     agent: key.phase === 'review' ? 'code-reviewer' : task.agentType,
-    model: key.phase === 'review' ? 'openai/hard' : context.args.models[task.tier],
+    model: key.phase === 'review' ? reviewModelOf(context.args) : context.args.models[task.tier],
     text,
     requiredFields,
     slotKey,
@@ -138,8 +161,8 @@ function childSpec(context: RunContext, task: WaveTask, text: string, requiredFi
   }
 }
 
-async function implement(context: RunContext, task: WaveTask, findings: readonly string[], attempt: number): Promise<ImplementAttempt> {
-  const text = buildImplementPrompt(context.args, context.dependencies.prompts, task, findings)
+async function implement(context: RunContext, task: WaveTask, correction: Correction, attempt: number): Promise<ImplementAttempt> {
+  const text = buildImplementPrompt(context.args, context.dependencies.prompts, task, correction)
   const key = stepKeyFor(task, attempt === 0 ? 'implement' : 'correct', attempt)
   const spec = childSpec(context, task, text, IMPLEMENTER_FIELDS, `${task.id}:implement:${attempt}`, key)
   await recordStepStart(context, task, key, spec.model)
@@ -178,29 +201,53 @@ async function review(context: RunContext, task: WaveTask, report: Report, round
   return { failure: result.reason }
 }
 
+function withChecks(outcome: TaskOutcome, task: WaveTask, checks: readonly CheckRun[]): TaskOutcome {
+  return task.checks?.length ? { ...outcome, checks } : outcome
+}
+
 function blockedOutcome(report: Report | null, reason: string, rounds: number, reviews: readonly ReviewVerdict[]): TaskOutcome {
   return { state: 'blocked', rounds, reviews, report, reason }
 }
 
-async function reviewLoop(context: RunContext, task: WaveTask, firstReport: Report): Promise<TaskOutcome> {
-  const reviews: ReviewVerdict[] = []
-  let report = firstReport
-  for (let round = 0; ; round++) {
-    const step = await review(context, task, report, round)
-    if ('failure' in step) return blockedOutcome(report, step.failure, round, reviews)
-    reviews.push(step.verdict)
-    if (step.verdict.verdict === 'PASS') return { state: 'reviewed', rounds: round, reviews, report }
-    if (round === MAX_CORRECTION_ROUNDS) return { state: 'stopped', rounds: round, reviews, report, reason: 'review-failed' }
-    const attempt = await implement(context, task, step.verdict.findings, round + 1)
-    if (attempt.failure !== null) return blockedOutcome(attempt.report, attempt.failure, round + 1, reviews)
-    report = attempt.report
-  }
+function checkFinding(result: GateCommandResult): string {
+  const status = result.exitCode === null ? `timed out (${result.reason ?? 'no exit code'})` : `exited with ${result.exitCode}`
+  return `The check \`${result.command}\` ${status}. Last lines of output:\n${result.outputTail}`
+}
+
+async function runTaskChecks(context: RunContext, task: WaveTask): Promise<CheckRun> {
+  const run = context.dependencies.runChecks ?? runChecksInShell
+  const commands = await run({
+    directory: context.dependencies.directory,
+    commands: task.checks ?? [],
+    timeoutSeconds: context.args.checkTimeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS,
+  })
+  return { passed: commands.every((entry) => entry.exitCode === 0), commands }
 }
 
 async function runTask(context: RunContext, task: WaveTask): Promise<TaskOutcome> {
-  const attempt = await implement(context, task, [], 0)
-  if (attempt.failure !== null) return blockedOutcome(attempt.report, attempt.failure, 0, [])
-  return reviewLoop(context, task, attempt.report)
+  const reviews: ReviewVerdict[] = []
+  const checks: CheckRun[] = []
+  let correction = NO_CORRECTION
+  for (let attempt = 0; ; attempt++) {
+    const implemented = await implement(context, task, correction, attempt)
+    if (implemented.failure !== null) return withChecks(blockedOutcome(implemented.report, implemented.failure, attempt, reviews), task, checks)
+    const report = implemented.report
+    if (task.checks?.length) {
+      const checkRun = await runTaskChecks(context, task)
+      checks.push(checkRun)
+      if (!checkRun.passed) {
+        if (attempt === MAX_CORRECTION_ROUNDS) return withChecks({ state: 'stopped', rounds: attempt, reviews, report, reason: 'checks-failed' }, task, checks)
+        correction = { source: 'checks', findings: checkRun.commands.filter((entry) => entry.exitCode !== 0).map(checkFinding) }
+        continue
+      }
+    }
+    const step = await review(context, task, report, attempt)
+    if ('failure' in step) return withChecks(blockedOutcome(report, step.failure, attempt, reviews), task, checks)
+    reviews.push(step.verdict)
+    if (step.verdict.verdict === 'PASS') return withChecks({ state: 'reviewed', rounds: attempt, reviews, report }, task, checks)
+    if (attempt === MAX_CORRECTION_ROUNDS) return withChecks({ state: 'stopped', rounds: attempt, reviews, report, reason: 'review-failed' }, task, checks)
+    correction = { source: 'review', findings: step.verdict.findings }
+  }
 }
 
 function buildResult(plan: WaveKind, status: WaveResult['status'], tasks: WaveResult['tasks'], gate: GateResult | null, reason?: string): WaveResult {

@@ -16,6 +16,7 @@ The parent owns orchestration and selects a role from the current visible agent 
 | `architect-reviewer` | `openai/hard` | Design and architecture review; the Architect committee perspective and tiebreaker |
 | `qa-expert` | `openai/hard` | The Advocate committee perspective and quality analysis |
 | `code-reviewer` | `openai/hard` | Every independent implementation or specification review |
+| `final-reviewer` | `openai/review` | The final feature-level review of `subagent-driven-development`, against the cumulative diff |
 | `complex-worker` | `openai/hard` | Known difficult root-cause, integration, or security analysis, or explicitly escalated approved work |
 
 Use the `architect-reviewer` for design or architecture reviews and `code-reviewer` for implementation reviews. Known planning, review, or difficult work starts on its required hard role; do not spend a cheap attempt first. A COMPLEX workflow may still contain bounded implementation tasks for `stack-specialist` on `openai/easy`; workflow classification does not set every task's model.

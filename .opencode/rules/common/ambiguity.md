@@ -1,41 +1,22 @@
-# Ambiguity Detection
+# Ambiguity
 
-When you detect ambiguity, you must ask for clarification and not guess.
+Resolve a gap with the cheapest reliable source. Ask the user only for what only the user can decide.
 
-## Detecting ambiguous requests
+## Before You Ask
 
-The amount of reasoning that a gap needs is the primary signal.
+1. If the code, the configuration, the tests or the documentation can answer the question, read them. Do not ask the user.
+2. If an external fact answers the question, verify it from a current, authoritative source. Report what you checked and which source you used.
+3. If several readings remain plausible and the choice is cheap to undo, pick the most likely reading. State it in one line, for example `I assume X because Y`, and continue.
+4. Ask the user only when the choice is expensive to undo or changes the scope. Also ask when it depends on a preference that only the user knows.
 
-**Proceed without clarification when:**
-- Only one interpretation is sensible in context, and resolving it needs no reasoning
+## How to Ask
 
-**Stop and seek clarification when:**
-- You justify a choice between competing interpretations
-- You weigh multiple plausible readings
-- You substitute a guess for information that the user did not provide
-- You reason around or reinterpret an instruction that the user gave clearly
+Ask one direct question. Give your recommendation and the reason for it. If the rest of the task does not depend on the answer, continue with that part while you wait.
 
-If obeying an apparently clear instruction needs deliberation or justification, treat this as a tripwire. Stop before you produce the main output.
+## Clear Instructions
 
-## Resolving detected ambiguity
+If an instruction from the user is clear, follow it. Reasoning about how to apply it is normal work and is not a reason to stop. If it conflicts with another instruction, stop and ask. Also stop if it causes harm that the user cannot have intended.
 
-Classify the gap into one of two categories.
+## After the Gap Is Resolved
 
-**User intent or preference** (only the user can resolve):
-- Identify the specific gap
-- Ask one direct question
-- Do not proceed until the user answers
-
-**Externally verifiable fact**:
-- Do not ask the user
-- Verify the fact from a current, authoritative source
-- Proceed with the verified information
-- Report what you checked and which source you consulted
-
-## Post-resolution recommendations
-
-After you resolve ambiguity, evaluate whether the gap warrants one of these:
-
-- **Standing instruction**: the gap is a recurring user preference. Recommend capturing it as a persistent instruction.
-- **Skill**: the resolution took several steps. Surface the procedure as a candidate skill and do not discard it.
-- **Neither**: the gap was a one-off. State this plainly so that the user can improve future requests.
+If the gap shows a recurring preference, recommend capturing it as a standing instruction. If the resolution took several steps, suggest it as a candidate skill.

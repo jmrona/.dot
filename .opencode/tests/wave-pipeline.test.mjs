@@ -40,8 +40,9 @@ test('development skill offers the commit all tasks option at the wave checkpoin
   assert.match(development(), /"Commit all tasks"/, 'one question per wave')
 })
 
-test('development skill caps a wave at 4 implementers', () => {
-  assert.match(development(), /at most 4 implementers/i, 'wave width is capped')
+test('development skill caps a wave at the hard subagent limit', () => {
+  assert.match(development(), /at most as many implementers as the hard subagent limit/i, 'wave width is capped')
+  assert.match(development(), /at most 4 implementers/i, 'the default cap stays visible')
 })
 
 test('development skill requires each task to declare writes', () => {

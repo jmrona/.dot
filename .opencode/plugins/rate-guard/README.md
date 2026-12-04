@@ -66,13 +66,13 @@ The file is `config.json`, next to `index.ts`:
 
 ```json
 {
-  "maxConcurrentHardSubagents": 3
+  "maxConcurrentHardSubagents": 4
 }
 ```
 
 `maxConcurrentHardSubagents` is a whole number from 1 to 10. The plugin reads it once at start-up. The default in the code is 2. If the file is missing, is not valid JSON, is not a JSON object, or holds a value outside 1 to 10, the plugin logs a warning that names the file and uses 2.
 
-The `implementer` plugin reads the same file. It loads the limit through `loadHardLimit` from this plugin and imports the semaphore from this folder. The `rate-guard` folder must therefore stay next to `implementer`.
+The `implementer` plugin reads the same file. It loads the limit through `loadHardLimit` from this plugin and imports the semaphore from this folder. It also uses the limit as the largest number of tasks in one wave. Every task reviewer of a wave then gets a slot at once. The `rate-guard` folder must therefore stay next to `implementer`.
 
 ## State
 

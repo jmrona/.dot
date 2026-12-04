@@ -2,13 +2,13 @@
 
 ## Mandatory Skill Usage
 
-You **MUST** use skills when they are available and relevant to the task at hand. Skills are not optional suggestions; they are required workflow steps. If a skill exists that matches your current task, you **MUST** invoke it via the skill before proceeding with any other response, including clarifying questions, file reads, or codebase exploration.
+You **MUST** use a skill when its description clearly matches the task at hand. Skills are required workflow steps, not optional suggestions. Invoke a matching skill before you ask a question, propose a plan, edit a file, or dispatch a subagent. You can read code and files first to find out which skill applies.
 
-## The 1% Rule
+## When a Skill Applies
 
-If you believe there is even a 1% chance a skill might apply to the current task, you **MUST** invoke it. The cost of invoking a skill that turns out not to fit is zero: read the skill, decide it does not apply, and continue. The cost of failing to invoke a skill that does apply is a broken workflow.
+Invoke a skill when its description matches the task, or when another rule names it as a mandatory pairing. If you are unsure whether a skill fits, read its description and decide. Do not invoke every skill that is loosely related, because each one costs attention that the task needs.
 
-You **MUST NOT** rationalise your way out of this. "Probably does not apply", "close enough without it", "I remember what it says" are all failures of the 1% rule. The short path in `workflow.md` waives only the `brainstorming` router, not any other skill.
+Do not skip a skill that matches. "I remember what it says" is not a reason to skip it, because skills change. The short path in `workflow.md` waives only the `brainstorming` router, not any other skill.
 
 ## Skill Discovery
 
@@ -22,18 +22,16 @@ You **MUST** invoke skills via the skill. You **MUST NOT** use the read tool to 
 
 Once a skill is invoked in a conversation, its content is in context, and you do not need to re-invoke it for the same task. Different tasks in the same conversation may require the same skill to be re-read if the context has drifted significantly, but this is a judgement call, not a requirement.
 
-## Skill Check Comes Before Everything
+## Skill Check Comes Before Decisions
 
-You **MUST** perform the skill check before any of:
+Do the skill check before any of these:
 
 - Asking the user a clarifying question
-- Reading project files to build context
-- Exploring the codebase with grep or glob
 - Proposing a plan or approach
 - Writing any code or editing any file
 - Dispatching a subagent
 
-Clarifying questions are themselves tasks, and there may be a skill governing how to ask them (for example, `brainstorming` covers intent-gathering). "Let me gather context first" is not an exemption; skills are what tell you how to gather context.
+You can read project files and search the codebase before the skill check, to find out which skill applies. Clarifying questions are themselves tasks, and a skill can govern how to ask them. For example, `brainstorming` covers intent-gathering.
 
 ## Skill Priority
 
@@ -58,7 +56,7 @@ The skills that answer "help me understand X" overlap by design, so their bounda
 
 | Request                                                                   | Skill                                       |
 |---------------------------------------------------------------------------|---------------------------------------------|
-| Any conceptual question: "explain X", "what is X", "que es X", "how does X work", "why is it built this way", "what's the difference between X and Y" | `explain` (default) |
+| The user wants to learn a concept: "explain X", "what is X", "que es X", "how does X work", "why is it built this way", "what's the difference between X and Y" | `explain` (default) |
 | The user explicitly asks for something short: "brief version", "one line", "just the gist", "resumelo" | `explain` (concise answer) |
 | Another skill needs a self-contained definition mid-task                   | `explain`                   |
 | The user wants to *implement* a ticket with guidance rather than understand a concept | `ticket-coach`                    |
@@ -69,16 +67,9 @@ The skills that answer "help me understand X" overlap by design, so their bounda
 
 `code-tour` is the one skill in this table that is **explicitly invoked only**, and it is the one exception to the 1% rule above. Ambiguity resolves *against* it: a broad question like "how does this repository work" or "help me understand the architecture" is `explain`, not a tour, because a tour is an expensive multi-step interaction the user did not ask for. Only `/tour`, or the words tour or walkthrough (in whichever language the user is writing), select it. Conversely, once one of those is present, `code-tour` wins over `explain` outright.
 
-### Answering Directly Is the Failure Mode
+### When to Answer Directly
 
-You **MUST NOT** answer a conceptual question from your own knowledge instead of invoking `explain`. This is the single most common way this rule leaks. Every one of the following is a violation:
-
-| Thought                                        | Reality                                                        |
-|------------------------------------------------|----------------------------------------------------------------|
-| "I already know the answer to this"            | Knowing the answer is not the point. `explain` calibrates it.   |
-| "This one is too basic to route"               | Basic questions are exactly where miscalibration goes unnoticed. |
-| "Invoking it is three steps for a one-line answer" | The step count is not a cost you are authorised to optimise.  |
-| "I'll answer now and route if they follow up"  | The follow-up arrives uncalibrated too.                         |
+Use `explain` when the user wants to understand a concept. Answer directly when a short factual question comes up inside a task. For example, the user asks which file defines a function. Do not route that through `explain`.
 
 For `explain` requests, the parent resolves `cognitive-profile`'s FLOW C and delegates the complete brief to the native utility as the skill describes. The parent relays the utility's explanation unedited and handles any later onboarding flow.
 
@@ -100,19 +91,6 @@ Subagents dispatched for a specific task **MUST NOT** run the skill-discovery sc
 
 If a subagent dispatch prompt directly instructs the subagent to use a specific skill, the subagent **MUST** invoke that skill. Otherwise, the subagent proceeds with the task as given.
 
-## Rationalisation Prevention
+## Judgement
 
-Every thought below means **stop and invoke the skill**:
-
-| Thought                             | Reality                                                       |
-|-------------------------------------|---------------------------------------------------------------|
-| "This is just a simple question"    | Questions are tasks. Check for skills.                        |
-| "Let me explore the codebase first" | Skills tell you how to explore. Check first.                  |
-| "This does not need a formal skill" | If a skill exists, use it.                                    |
-| "I remember this skill"             | Skills evolve. Invoke the current version.                    |
-| "The skill is overkill"             | Simple things become complex. Use it.                         |
-| "I know what that skill means"      | Knowing the concept is not using the skill. Invoke it.        |
-
-## No Exceptions
-
-There is no circumstance in which ignoring an available, relevant skill is acceptable. "I forgot", "it seemed simpler without", "just this once", and "this case is different" are all failures. Skills encode proven workflows and quality gates. Bypassing them undermines the quality and consistency these instructions exist to protect.
+Skills encode proven workflows and quality gates, so do not bypass a skill that matches the task. Do not invoke skills that do not match, either. A skill check that runs on every turn takes the reasoning that the task needs.

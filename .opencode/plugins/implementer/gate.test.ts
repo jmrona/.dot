@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 
-import { OUTPUT_TAIL_LINES, runGate, type GateInput } from './gate.ts'
+import { OUTPUT_TAIL_LINES, runChecks, runGate, type GateInput } from './gate.ts'
 
 let directory = ''
 let scratch = ''
@@ -118,4 +118,18 @@ test('rejects with the git message instead of crashing when the directory does n
   const missingDirectory = join(scratch, 'missing')
 
   await assert.rejects(runGate(input({ directory: missingDirectory })), /git rev-parse HEAD failed/)
+})
+
+test('runChecks runs the checks in order and stops at the first failure', async () => {
+  const results = await runChecks({ directory, commands: ['echo first', 'exit 4', 'echo never'], timeoutSeconds: 5 })
+  assert.deepEqual(results.map(({ command, exitCode }) => ({ command, exitCode })), [
+    { command: 'echo first', exitCode: 0 },
+    { command: 'exit 4', exitCode: 4 },
+  ])
+  assert.equal(results[0].outputTail, 'first')
+})
+
+test('runChecks runs every check when all of them pass', async () => {
+  const results = await runChecks({ directory, commands: ['true', 'true'], timeoutSeconds: 5 })
+  assert.deepEqual(results.map(({ exitCode }) => exitCode), [0, 0])
 })

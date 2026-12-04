@@ -2,6 +2,7 @@
 description: Performs independent, read-only reviews of implementation and specification quality.
 mode: subagent
 model: openai/hard
+textVerbosity: low
 hidden: false
 permissions:
   - action: edit

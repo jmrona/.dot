@@ -564,7 +564,7 @@ test('workflow rule keeps the ticket-run exception beside the short path', () =>
 
 test('skills policy states that the short path waives only the brainstorming router', () => {
   const policy = read('rules/common/skills-policy.md')
-  const rule = policy.slice(policy.indexOf('## The 1% Rule')).split('\n## ')[0]
+  const rule = policy.slice(policy.indexOf('## When a Skill Applies')).split('\n## ')[0]
 
   assert.match(rule, /short path in `workflow\.md` waives only the `brainstorming` router, not any other skill/)
   assert.match(policy, /unless the short path in `workflow\.md` applies/)
@@ -601,4 +601,15 @@ test('git rule keeps the full list of destructive commands', () => {
 
   assert.match(git, /`git stash drop` \/ `git stash clear`/)
   assert.match(git, /`git tag -d` of pushed tags/)
+})
+
+test('routes only the final feature-level review to final-reviewer on openai/review', () => {
+  const dispatch = read('skills/_shared/subagent-dispatch.md')
+  const development = read('skills/subagent-driven-development/SKILL.md')
+  const requestReview = read('skills/requesting-code-review/SKILL.md')
+
+  assert.ok(dispatch.includes('| `final-reviewer` | `openai/review` |'), 'dispatch table lists the final reviewer')
+  assert.match(development, /final review, it dispatches `final-reviewer` on `openai\/review`/)
+  assert.match(requestReview, /final feature-level review of `subagent-driven-development`, use `final-reviewer` on `openai\/review`/)
+  assert.match(requestReview, /Use `code-reviewer` on `openai\/hard` for implementation reviews/)
 })

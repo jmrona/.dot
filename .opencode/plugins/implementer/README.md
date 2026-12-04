@@ -1,12 +1,12 @@
 # implementer
 
-Adds the `implement_wave` tool to opencode. The tool runs one wave of an approved implementation plan. It starts a child session for each task. A second child session reviews the work. If the review fails, the tool repeats the work. Then the tool runs the proof commands of the plan.
+Adds the `implement_wave` tool to opencode. The tool runs one wave of an approved implementation plan. It starts a child session for each task. If the task has checks, the tool runs them. A second child session then reviews the work. If a check or the review fails, the tool repeats the work. Then the tool runs the proof commands of the plan.
 
 ## Where it acts
 
 The tool belongs to the root session that calls it. The skill `.opencode/skills/subagent-driven-development/SKILL.md` calls it, once for each wave. On entry, the tool switches the root session to the `build` agent.
 
-The child sessions are children of the root session. Each implementer uses the `agentType` that the task names. The tool starts a reviewer only after the implementer reports success and the tool collects evidence. Each correction round follows the same sequence, up to 3 attempts.
+The child sessions are children of the root session. Each implementer uses the `agentType` that the task names. The tool starts a reviewer only after the implementer reports success, the task checks pass, and the tool collects evidence. Each correction round follows the same sequence, up to 3 attempts.
 
 ## What it hooks
 
@@ -19,9 +19,11 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
 - `models`: a map from each tier name to a model id of the form `provider/id`.
 - `proofCommands`: the shell commands of the gate.
 - `completed` and `stopped`: the ids of the tasks from earlier waves.
-- `tasks`: each task has `id`, `title`, `brief`, `tier`, `agentType`, `writes`, `dependsOn` and `acceptance`.
+- `tasks`: each task has `id`, `title`, `brief`, `tier`, `agentType`, `writes`, `dependsOn` and `acceptance`. A task can also have `checks`, an array of shell commands.
+- `reviewTier`: optional. The tier in `models` whose model reviews every task of the wave. Without it, the reviewer uses `openai/hard`.
 - `proofTimeoutSeconds`: optional, 1200 by default.
 - `childTimeoutSeconds`: optional, 1800 by default.
+- `checkTimeoutSeconds`: optional, 600 by default.
 
 ## How it works
 
@@ -33,12 +35,15 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
    - a dependency cycle
    - two unordered tasks that write the same path
    - a tier with no model in `models`
-2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It runs the tasks whose dependencies are all in `completed`, up to 4 tasks. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
+   - a `checks` field that is not an array of non-empty strings
+   - a `reviewTier` that is empty or has no model in `models`
+2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It runs the tasks whose dependencies are all in `completed`, up to the hard limit from `rate-guard/config.json`. Without that file, the limit is 2. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
 3. The tool switches the root session to `build` and reads the working directory of the root session. The result field `rootAgentSwitch` reports `switched`, `already-build` or `failed: <message>`. If the root session has no working directory, the tool returns `aborted` with a reason.
 4. The tasks of the wave run in parallel. For each task, the tool creates an implementer child session with the model of the task tier. The prompt holds a subagent preamble, the implementer template, the task fields, the base SHA, a rule against git writes, and the reply format.
-5. The tool collects change evidence before it requests a reviewer slot. The read-only reviewer receives the task, the implementer report, and the evidence. The reviewer must not run shell commands.
-6. If the verdict is `FAIL`, the tool starts a new implementer session with the findings in a correction round. The session reads the earlier edits from the working tree. A new review follows. The tool allows 2 correction rounds, so a task gets at most 3 reviews.
-7. After the wave, the tool runs the gate, but only if at least one task passed its review. If no task did, the result is `completed` and `gate` is `null`.
+5. If the task has `checks`, the tool runs them one after another with `sh -c` in the working directory. It stops at the first failure. Each check gets `checkTimeoutSeconds` and runs once more if it times out. If a check fails, the tool skips the review and starts a correction round. The round carries the failing command and the last 40 lines of its output. The implementer prompt lists the checks, so the implementer can run them first.
+6. The tool then collects change evidence before it requests a reviewer slot. The read-only reviewer receives the task, the implementer report, and the evidence. The reviewer must not run shell commands.
+7. If the verdict is `FAIL`, the tool starts a new implementer session with the findings in a correction round. The session reads the earlier edits from the working tree. The checks and a new review follow. The tool allows 2 correction rounds in all, for failed checks and failed reviews together. A task therefore gets at most 3 implementer sessions.
+8. After the wave, the tool runs the gate, but only if at least one task passed its review. If no task did, the result is `completed` and `gate` is `null`.
 
 ### Child sessions
 
@@ -71,9 +76,9 @@ At setup, the plugin reads `implementer-prompt.md` and `reviewer-prompt.md` from
 
 - `reviewed`: a reviewer returned `PASS`. After a passing gate, the state becomes `verified`.
 - `blocked`: the implementer did not report success, a child run failed, or the tool could not collect review evidence. The `reason` holds the cause. A reviewer reply with no valid verdict counts as a `FAIL` with the finding `The reviewer returned no valid verdict.`
-- `stopped`: the review still failed after the last correction round. The reason is `review-failed`.
+- `stopped`: the review or the checks still failed after the last correction round. The reason is `review-failed` or `checks-failed`.
 
-Each task also has `rounds`, `reviews` and `report`.
+Each task also has `rounds`, `reviews` and `report`. A task with `checks` also has `checks`: one entry for each run, with `passed` and `commands`. Each command entry has `command`, `exitCode`, `outputTail` and an optional `reason`.
 
 ### Gate
 
@@ -95,7 +100,7 @@ The result holds `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `roo
 
 ## Configuration
 
-The plugin reads `../rate-guard/config.json` at setup, in the folder of the rate-guard plugin. It uses the key `maxConcurrentHardSubagents`, a whole number from 1 to 10. The value sets how many child sessions with the `openai/hard` model can run at the same time.
+The plugin reads `../rate-guard/config.json` at setup, in the folder of the rate-guard plugin. It uses the key `maxConcurrentHardSubagents`, a whole number from 1 to 10. The value sets how many child sessions with the `openai/hard` model can run at the same time. It also sets the largest number of tasks in one wave.
 
 The plugin logs a warning and uses the limit 2 in two cases. Either the file is missing or unreadable, or the key is not a whole number from 1 to 10.
 
@@ -129,8 +134,10 @@ The plugin also reads the two templates of the skill `subagent-driven-developmen
 
 - The gate stops a timed-out proof command by sending only `SIGTERM` to its process group. It sends no stronger signal.
 - The evidence is cumulative. It is not an atomic snapshot or proof of authorship. The 64 MiB limit bounds evidence collection, not model input.
-- The tool runs at most 4 tasks per call. Call it again for the `remaining` tasks.
-- Only a model that is exactly `openai/hard` takes a slot. Other models are not limited.
+- The tool runs at most as many tasks per call as the hard limit. Call it again for the `remaining` tasks. The limit is read at setup, so a later `/hard-limit` change applies to the wave size after a restart.
+- The tasks of a wave share the working tree, so a check can see the half-done edits of another task. Keep checks on the task's own `writes`.
+- The checks have no row in the progress panel. Their results are in the task result.
+- Only a model that is exactly `openai/hard` takes a slot. Other models are not limited, so a wave with another `reviewTier` is not limited either.
 - A task whose third review still fails is `stopped`. The tool does not retry it in the same call.
 - The gate does not run if no task reached `reviewed`.
 - The gate compares changed paths with `writes` exactly, even when the evidence includes descendants of a declared directory.

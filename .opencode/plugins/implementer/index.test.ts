@@ -522,3 +522,15 @@ test('buildImplementWaveSchemas declares no prompts field in the tool input', ()
   assert.ok(Object.hasOwn(input, 'baseSha'))
   assert.equal(Object.hasOwn(input, 'prompts'), false)
 })
+
+test('executeImplementWave caps the wave at the configured maximum size', async () => {
+  const base = (validInput().tasks as object[])[0]
+  const input = validInput({ tasks: [base, { ...base, id: 'T2', writes: ['src/T2.ts'] }] })
+  const fixture = createDependencies({ replies: [DONE_REPLY, PASS_REPLY] })
+
+  const output = await executeImplementWave({ ...fixture.dependencies, maxWaveSize: 1 }, input, rootContext())
+  const result = JSON.parse(output.output)
+
+  assert.deepEqual(result.wave, ['T1'])
+  assert.deepEqual(result.remaining, ['T2'])
+})

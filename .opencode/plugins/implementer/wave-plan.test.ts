@@ -250,3 +250,48 @@ test('planWave returns nothing-to-run with held ids when every pending task is h
   )
 })
 
+
+test('planWave caps the wave at the given maximum size', () => {
+  const tasks = ['A', 'B', 'C', 'D', 'E'].map((id) => task(id))
+  const plan = planWave(planInput({ tasks }), 3)
+  assert.equal(plan.kind, 'wave')
+  assert.deepEqual(idsOf((plan as WaveResult).wave), ['A', 'B', 'C'])
+  assert.deepEqual((plan as WaveResult).remaining, ['D', 'E'])
+})
+
+test('planWave accepts a task with checks', () => {
+  const wave = waveOf(planInput({ tasks: [task('A', { checks: ['node --test tests/a.test.mjs'] })] }))
+  assert.deepEqual(wave.wave[0].checks, ['node --test tests/a.test.mjs'])
+})
+
+test('planWave rejects checks that are not an array of non-empty strings', () => {
+  for (const checks of ['node --test', [''], [3]]) {
+    assert.equal(
+      problemOf(planInput({ tasks: [{ ...task('A'), checks }] })),
+      'Task "A" field checks must be an array of non-empty command strings. Omit the field when the task has no checks.',
+    )
+  }
+})
+
+test('planWave rejects a check timeout that is not a positive finite number', () => {
+  assert.match(problemOf(planInput({ tasks: [task('A')], checkTimeoutSeconds: 0 })), /^args\.checkTimeoutSeconds must be a positive/)
+})
+
+test('planWave rejects a review tier that is not a non-empty string', () => {
+  assert.equal(
+    problemOf(planInput({ tasks: [task('A')], reviewTier: '' })),
+    'args.reviewTier must be a non-empty tier name when present. Omit the field to review on openai/hard.',
+  )
+})
+
+test('planWave rejects a review tier that has no model', () => {
+  assert.equal(
+    problemOf(planInput({ tasks: [task('A')], reviewTier: 'review' })),
+    'args.reviewTier is "review", which has no model in args.models. Add a model for that tier, or omit reviewTier.',
+  )
+})
+
+test('planWave accepts a review tier that has a model', () => {
+  const wave = waveOf(planInput({ tasks: [task('A')], models: { standard: 'model-standard', review: 'openai/review' }, reviewTier: 'review' }))
+  assert.equal(wave.args.reviewTier, 'review')
+})

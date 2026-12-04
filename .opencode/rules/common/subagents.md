@@ -6,7 +6,16 @@ These rules apply to every subagent dispatch, regardless of which skill is dispa
 
 You **MUST NOT** let a subagent inherit your session history. Every dispatch starts from a clean slate. You **MUST** construct exactly the context the subagent needs: the task description, the relevant files or file contents, the acceptance criteria, and any constraints. Do not assume the subagent knows anything you have not told it in the dispatch.
 
-You **MUST NOT** instruct a subagent to "discover" context on its own when you can provide it directly. Subagents exploring the codebase to rebuild context you already hold is a waste.
+Give the subagent the context that you already hold, so that it does not rebuild it. The subagent can still read the files that it needs to verify that context or to fill a gap.
+
+Write every brief with these parts:
+
+- The goal, and why it matters.
+- What you already know or have ruled out.
+- The relevant files, with paths.
+- The constraints and the approved scope.
+- The acceptance criteria.
+- What to return, and in what form.
 
 ## Git Operations
 

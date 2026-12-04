@@ -32,6 +32,7 @@ When you decompose work for `subagent-driven-development`, give each task these 
 - `produces`: the outputs that other tasks use.
 - `consumes`: the outputs that the task needs from other tasks.
 - Acceptance criteria.
+- `checks`: fast commands that prove the task before its review. Use only commands that take file paths, on the task's `writes`. The tests of one Go package or Rust crate that the task owns also qualify. Leave whole-project checks to the wave gate.
 
 Apply the criteria in the `### Wave Formation` section of `skills/subagent-driven-development/SKILL.md` to place tasks in waves. If you are unsure whether two tasks can share a wave, put them in separate waves.
 

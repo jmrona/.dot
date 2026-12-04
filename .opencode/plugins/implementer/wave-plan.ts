@@ -1,4 +1,4 @@
-export const MAX_WAVE_SIZE = 4
+export const DEFAULT_MAX_WAVE_SIZE = 4
 
 export interface WaveTask {
   readonly id: string
@@ -9,6 +9,7 @@ export interface WaveTask {
   readonly acceptance: readonly string[]
   readonly tier: string
   readonly agentType: string
+  readonly checks?: readonly string[]
 }
 
 export interface WaveArgs {
@@ -21,6 +22,8 @@ export interface WaveArgs {
   readonly tasks: readonly WaveTask[]
   readonly proofTimeoutSeconds?: number
   readonly childTimeoutSeconds?: number
+  readonly checkTimeoutSeconds?: number
+  readonly reviewTier?: string
 }
 
 export type WavePlan =
@@ -65,7 +68,7 @@ const TASK_SHAPE: readonly FieldRule[] = [
   ['agentType', 'string'],
 ]
 
-const OPTIONAL_TIMEOUT_FIELDS: readonly string[] = ['proofTimeoutSeconds', 'childTimeoutSeconds']
+const OPTIONAL_TIMEOUT_FIELDS: readonly string[] = ['proofTimeoutSeconds', 'childTimeoutSeconds', 'checkTimeoutSeconds']
 
 interface PlanGraph {
   readonly tasks: readonly WaveTask[]
@@ -107,6 +110,22 @@ function findTaskProblem(tasks: readonly unknown[]): string | null {
     const record = task as UnknownRecord
     const violation = findShapeViolation(record, TASK_SHAPE)
     if (violation) return taskMessage(taskLabel(record, index), violation, record)
+    const checksProblem = findChecksProblem(record, index)
+    if (checksProblem) return checksProblem
+  }
+  return null
+}
+
+function findChecksProblem(task: UnknownRecord, index: number): string | null {
+  if (task.checks === undefined) return null
+  if (Array.isArray(task.checks) && task.checks.every((command) => typeof command === 'string' && command.trim() !== '')) return null
+  return `Task ${taskLabel(task, index)} field checks must be an array of non-empty command strings. Omit the field when the task has no checks.`
+}
+
+function findReviewTierProblem(args: UnknownRecord): string | null {
+  if (args.reviewTier === undefined) return null
+  if (typeof args.reviewTier !== 'string' || args.reviewTier === '') {
+    return 'args.reviewTier must be a non-empty tier name when present. Omit the field to review on openai/hard.'
   }
   return null
 }
@@ -133,7 +152,7 @@ function findArgsProblem(input: unknown): string | null {
   const args = input as UnknownRecord
   const topLevelViolation = findShapeViolation(args, TOP_LEVEL_SHAPE)
   if (topLevelViolation) return fieldMessage(`args.${topLevelViolation[0]}`, topLevelViolation[1])
-  return findTaskProblem(args.tasks as readonly unknown[]) ?? findTimeoutProblem(args)
+  return findTaskProblem(args.tasks as readonly unknown[]) ?? findTimeoutProblem(args) ?? findReviewTierProblem(args)
 }
 
 function indexById(tasks: readonly WaveTask[]): ReadonlyMap<string, WaveTask> {
@@ -202,6 +221,11 @@ function findMissingModel(graph: PlanGraph, models: Readonly<Record<string, stri
   return `Task "${task.id}" has tier "${task.tier}", which has no model in args.models. Resolve a model for that tier.`
 }
 
+function findMissingReviewModel(args: WaveArgs): string | null {
+  if (args.reviewTier === undefined || hasModelForTier(args.models, args.reviewTier)) return null
+  return `args.reviewTier is "${args.reviewTier}", which has no model in args.models. Add a model for that tier, or omit reviewTier.`
+}
+
 function findPlanProblem(args: WaveArgs): string | null {
   const graph: PlanGraph = { tasks: args.tasks, tasksById: indexById(args.tasks) }
   return (
@@ -209,7 +233,8 @@ function findPlanProblem(args: WaveArgs): string | null {
     findUnknownDependency(graph, args.completed) ??
     findCycle(graph) ??
     findWriteConflict(graph) ??
-    findMissingModel(graph, args.models)
+    findMissingModel(graph, args.models) ??
+    findMissingReviewModel(args)
   )
 }
 
@@ -222,7 +247,7 @@ function dependsOnStopped(graph: PlanGraph, stopped: readonly string[], task: Wa
   return [...ancestorIds(graph, task)].some((id) => stopped.includes(id))
 }
 
-function selectWave(args: WaveArgs): WavePlan {
+function selectWave(args: WaveArgs, maxWaveSize: number): WavePlan {
   const graph: PlanGraph = { tasks: args.tasks, tasksById: indexById(args.tasks) }
   const pendingTasks = pendingTasksOf(args)
   const heldIds = pendingTasks
@@ -230,7 +255,7 @@ function selectWave(args: WaveArgs): WavePlan {
     .map((task) => task.id)
   const wave = pendingTasks
     .filter((task) => !heldIds.includes(task.id) && task.dependsOn.every((id) => args.completed.includes(id)))
-    .slice(0, MAX_WAVE_SIZE)
+    .slice(0, maxWaveSize)
   const waveIds = wave.map((task) => task.id)
   const remaining = pendingTasks
     .map((task) => task.id)
@@ -239,11 +264,11 @@ function selectWave(args: WaveArgs): WavePlan {
   return { kind: 'wave', args, wave, held: heldIds, remaining }
 }
 
-export function planWave(input: unknown): WavePlan {
+export function planWave(input: unknown, maxWaveSize: number = DEFAULT_MAX_WAVE_SIZE): WavePlan {
   const argsProblem = findArgsProblem(input)
   if (argsProblem) return { kind: 'invalid', problem: argsProblem }
   const args = input as WaveArgs
   const planProblem = findPlanProblem(args)
   if (planProblem) return { kind: 'invalid', problem: planProblem }
-  return selectWave(args)
+  return selectWave(args, maxWaveSize)
 }

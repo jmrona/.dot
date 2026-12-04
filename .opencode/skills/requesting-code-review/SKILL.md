@@ -22,7 +22,7 @@ If `git rev-parse --is-inside-work-tree` fails, the working directory is not a g
 
    In orchestrated work, `BASE_SHA` is the commit at the start of the current task and `HEAD_SHA` is the current commit.
 
-2. **Select the reviewer.** Use `code-reviewer` on `openai/hard` for implementation reviews, or `architect-reviewer` on `openai/hard` for design or architecture reviews. Use another visible hard specialist only when it is more specific to the review. If the required role or alias is unavailable, report `BLOCKED`; do not substitute silently.
+2. **Select the reviewer.** Use `code-reviewer` on `openai/hard` for implementation reviews, or `architect-reviewer` on `openai/hard` for design or architecture reviews. For the final feature-level review of `subagent-driven-development`, use `final-reviewer` on `openai/review` instead. Use another visible hard specialist only when it is more specific to the review. If the required role or alias is unavailable, report `BLOCKED`; do not substitute silently.
 
 3. **Fill the template.** Open `code-reviewer.md` in this skill directory and populate:
 

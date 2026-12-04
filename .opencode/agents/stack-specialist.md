@@ -2,6 +2,7 @@
 description: Stack-aware senior developer for bounded implementation and investigation tasks.
 mode: subagent
 model: openai/easy
+textVerbosity: low
 hidden: false
 permissions:
   - action: subagent

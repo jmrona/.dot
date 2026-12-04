@@ -2,6 +2,7 @@
 description: Handles bounded difficult reasoning, integration, security, and explicitly escalated implementation or investigation tasks.
 mode: subagent
 model: openai/hard
+textVerbosity: low
 hidden: false
 permissions:
   - action: subagent

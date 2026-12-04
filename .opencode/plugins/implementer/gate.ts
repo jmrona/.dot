@@ -65,6 +65,18 @@ function bareChangedPath(statusLine: string): string {
   return withoutStatus.includes(' -> ') ? withoutStatus.split(' -> ').pop()! : withoutStatus
 }
 
+export interface ChecksInput { readonly directory: string; readonly commands: readonly string[]; readonly timeoutSeconds: number }
+
+export async function runChecks(input: ChecksInput): Promise<readonly GateCommandResult[]> {
+  const results: GateCommandResult[] = []
+  for (const command of input.commands) {
+    const result = await runProofCommand(command, input.directory, input.timeoutSeconds)
+    results.push(result)
+    if (result.exitCode !== 0) break
+  }
+  return results
+}
+
 export async function runGate(input: GateInput): Promise<GateResult> {
   const commands: GateCommandResult[] = []
   for (const command of input.proofCommands) {

@@ -8,7 +8,7 @@ import { createSlotSemaphore, type SlotSemaphore } from '../rate-guard/semaphore
 import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
 import { runGate, type GateInput, type GateResult } from './gate.ts'
 import { clearProgressFiles, createProgressRecorder, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
-import { planWave, type WavePlan } from './wave-plan.ts'
+import { DEFAULT_MAX_WAVE_SIZE, planWave, type WavePlan } from './wave-plan.ts'
 import { runWave, type PromptTemplates } from './wave-runner.ts'
 
 export const HARD_MODEL = 'openai/hard'
@@ -81,6 +81,7 @@ export interface ImplementWaveDependencies {
   readonly prompts: PromptTemplates
   readonly runGate: (input: GateInput) => Promise<GateResult>
   readonly progressDirectory: string
+  readonly maxWaveSize?: number
 }
 
 type WaveKind = Extract<WavePlan, { kind: 'wave' }>
@@ -174,7 +175,7 @@ export async function executeImplementWave(
   input: unknown,
   context: ImplementWaveContext,
 ): Promise<ImplementWaveOutput> {
-  const plan = planWave(input)
+  const plan = planWave(input, dependencies.maxWaveSize ?? DEFAULT_MAX_WAVE_SIZE)
   if (plan.kind === 'invalid') return toOutput({ status: 'invalid-args', problem: plan.problem })
   if (plan.kind === 'nothing-to-run') {
     return toOutput({ status: 'nothing-to-run', held: plan.held, remaining: plan.remaining })
@@ -217,6 +218,7 @@ export function buildImplementWaveSchemas(schema: SchemaModule): { input: unknow
     writes: strings,
     dependsOn: strings,
     acceptance: strings,
+    checks: schema.optional(strings),
   })
   const input = schema.Struct({
     baseSha: schema.String,
@@ -228,6 +230,8 @@ export function buildImplementWaveSchemas(schema: SchemaModule): { input: unknow
     tasks: schema.Array(task),
     proofTimeoutSeconds: schema.optional(schema.Number),
     childTimeoutSeconds: schema.optional(schema.Number),
+    checkTimeoutSeconds: schema.optional(schema.Number),
+    reviewTier: schema.optional(schema.String),
   })
   return { input, output: schema.String }
 }
@@ -249,7 +253,7 @@ async function setup(api: ImplementerApi): Promise<void> {
   await clearProgressFiles(PROGRESS_DIRECTORY, console.warn)
   const { Schema } = await import('effect')
   await registerImplementWave(
-    { api, semaphore, prompts, runGate, progressDirectory: PROGRESS_DIRECTORY },
+    { api, semaphore, prompts, runGate, progressDirectory: PROGRESS_DIRECTORY, maxWaveSize: limit },
     buildImplementWaveSchemas(Schema as unknown as SchemaModule),
   )
 }

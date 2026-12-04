@@ -100,7 +100,7 @@ Two tasks share a wave only if all of these hold:
 
 If you are unsure whether two tasks can share a wave, put them in separate waves.
 
-A wave holds at most 4 implementers. Split a wider wave in plan order.
+A wave holds at most as many implementers as the hard subagent limit, `maxConcurrentHardSubagents` in `plugins/rate-guard/config.json`. Split a wider wave in plan order. With the default limit of 4, a wave holds at most 4 implementers.
 
 ### Task Tracker Output
 
@@ -128,7 +128,7 @@ If `todowrite` is not available, keep the same layout as a numbered checklist in
 
 ## Running a Wave with implement_wave
 
-If the `implement_wave` tool is in your tool list, you **MUST** call the `implement_wave` tool for each wave. One call runs one wave of at most 4 tasks and blocks until the wave ends. Set the arguments to an actual JSON object:
+If the `implement_wave` tool is in your tool list, you **MUST** call the `implement_wave` tool for each wave. One call runs one wave and blocks until the wave ends. A wave holds at most as many tasks as the hard subagent limit. Set the arguments to an actual JSON object:
 
 - `baseSha`: the output of `git rev-parse HEAD`.
 - `dirtyAtBase`: the bare paths from `git status --porcelain -uall`, without the status prefix.
@@ -136,13 +136,15 @@ If the `implement_wave` tool is in your tool list, you **MUST** call the `implem
 - `proofCommands`: the whole-project checks of the wave gate.
 - `completed` and `stopped`: the task ids from earlier waves.
 - `tasks`: the decomposition. Each task needs `id`, `title`, `brief`, `writes`, `dependsOn`, `acceptance`, `tier` and `agentType`. The `agentType` is an opencode agent name. The `brief` holds the full task text and its context.
-- `proofTimeoutSeconds` and `childTimeoutSeconds`: optional, with defaults of 1200 and 1800.
+- `checks` in a task: optional. These are fast commands that the tool runs after the implementer reports and before the reviewer starts. They follow the rule for allowed checks in `./implementer-prompt.md`. That rule allows commands that take file paths, only on the task's `writes`. It also allows the tests of one Go package or Rust crate that the task owns. Never put a whole-project check here, because the tasks of a wave share the working tree. If a check fails, the task goes back to its implementer without a review.
+- `reviewTier`: optional. It names the tier in `models` whose model reviews every task of the wave. Omit it to review on `openai/hard`. The final feature-level review is the only review that uses `openai/review`, so omit `reviewTier` in ordinary waves.
+- `proofTimeoutSeconds`, `childTimeoutSeconds` and `checkTimeoutSeconds`: optional, with defaults of 1200, 1800 and 600.
 
 Every other field of the arguments must be present, with an empty array where nothing applies. Do not pass the prompt templates: `implement_wave` reads `./implementer-prompt.md` and `./reviewer-prompt.md` itself.
 
-On entry, the tool switches the root session to the `build` agent. It runs the implementer and reviewer child sessions, with up to 2 correction rounds. Then it runs the proof commands in its own code and reads the git HEAD and the git status. The tool owns dispatch, review, correction rounds, the gate and task states. You **MUST NOT** dispatch implementers or reviewers yourself for a wave that the tool runs. You **MUST NOT** change a state that the tool returned.
+On entry, the tool switches the root session to the `build` agent. It runs the implementer child sessions, the task checks and the reviewer child sessions, with up to 2 correction rounds. A failed check uses a correction round. Then it runs the proof commands in its own code and reads the git HEAD and the git status. The tool owns dispatch, review, correction rounds, the gate and task states. You **MUST NOT** dispatch implementers or reviewers yourself for a wave that the tool runs. You **MUST NOT** change a state that the tool returned.
 
-The result is JSON with `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `rootAgentSwitch`. Each task has a state of `verified`, `reviewed`, `blocked` or `stopped`, with `rounds`, `reviews`, `report` and `reason`. The `gate` holds `passed`, `headMoved`, `headSha`, `commands`, `changedPaths` and `unattributed`. It is `null` when no task reached review. Each entry of `gate.commands` has `command`, `exitCode`, `outputTail` and an optional `reason`.
+The result is JSON with `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `rootAgentSwitch`. Each task has a state of `verified`, `reviewed`, `blocked` or `stopped`, with `rounds`, `reviews`, `report` and `reason`. A task with `checks` also has `checks`, one entry for each run, with `passed` and `commands`. A task whose checks still fail after the last round is `stopped` with the reason `checks-failed`. The `gate` holds `passed`, `headMoved`, `headSha`, `commands`, `changedPaths` and `unattributed`. It is `null` when no task reached review. Each entry of `gate.commands` has `command`, `exitCode`, `outputTail` and an optional `reason`.
 
 Because the proof commands run in the tool's own code, you do not re-run them through a subagent. At the checkpoint, show the user `gate.commands` with the exit codes and output tails. Check that `gate.changedPaths` match the `writes` of the wave. If `rootAgentSwitch` reports a failure, show it to the user.
 
@@ -155,7 +157,7 @@ Act on the result as follows:
 - `completed` with no `verified` task, `gate` is `null`: run no checkpoint. Act on the `blocked` and `stopped` tasks.
 - After any `completed` result, call the tool again for the tasks in `remaining`, and report the `held` tasks to the user.
 - `blocked` task: no live agent exists, so edit the arguments of the task and call the tool again. Answer a `NEEDS_CONTEXT` in its `brief`. Raise its `tier` for a reasoning-capacity `BLOCKED`. Treat `BLOCKED_BY_SIBLING` as an ordinary `BLOCKED`, and call again once the sibling is verified and in `completed`.
-- `stopped` task: show the user the reviews. The user decides whether to add it to `stopped` or adjust it.
+- `stopped` task: show the user the reviews, or the failing `checks` when the reason is `checks-failed`. The user decides whether to add it to `stopped` or adjust it.
 - `gate-failed`: the partial edits of a `stopped` or `blocked` task in the same wave stay in the tree while the gate runs. Before you go to the user, check whether the failure comes from them. Show the user the gate output and say which task the failing output points at.
 - `aborted`: stop the work and show the user the reason.
 - `nothing-to-run`: report the `held` tasks to the user.
@@ -279,7 +281,7 @@ The procedure:
 
 1. **Identify the feature range.** Capture it only after the feature test prune is resolved, so that the review sees the pruned diff. Capture the base commit (`HEAD` at session start) and the head commit (current `HEAD`). Include the uncommitted diff of any skipped waves. Also include any prune removals left uncommitted because the user declined the extra prune commit.
 2. **Check the wave bookkeeping.** Every extraction task scheduled from a duplicate report ran and was committed. No `DONE_WITH_CONCERNS` item is left unresolved. The `git show --name-only` of each task commit is a subset of that task's `writes`. Every task's declared tests exist.
-3. **Invoke `requesting-code-review`** against that range. It dispatches `code-reviewer` on `openai/hard` using `skills/requesting-code-review/code-reviewer.md`, with the complete diff and verification evidence. This is the production-readiness review mandated by `../../rules/common/code-review.md`. The task reviews do not replace it.
+3. **Invoke `requesting-code-review`** against that range. For this final review, it dispatches `final-reviewer` on `openai/review` using `skills/requesting-code-review/code-reviewer.md`, with the complete diff and verification evidence. This is the production-readiness review mandated by `../../rules/common/code-review.md`. The task reviews do not replace it.
 4. **Process the reviewer output via `receiving-code-review`.** Apply severity discipline per `../../rules/common/code-review.md`:
    - **Critical** issues: stop and fix before reporting completion. Continue the implementer for the affected task scope in a new single-task wave. Run the full pipeline including the wave gate, then re-run the feature-level review.
    - **Important** issues: same as Critical for orchestrated work. Fix before completion.

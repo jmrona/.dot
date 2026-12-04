@@ -1,6 +1,7 @@
 {
 	"$schema": "https://opencode.ai/config.json",
 	"instructions": [
+		"/Users/jose.romero/.config/opencode/rules/common/agentic-work.md",
 		"/Users/jose.romero/.config/opencode/rules/common/ambiguity.md",
 		"/Users/jose.romero/.config/opencode/rules/common/code-review.md",
 		"/Users/jose.romero/.config/opencode/rules/common/coding-style.md",
@@ -16,14 +17,14 @@
 		"/Users/jose.romero/.config/opencode/rules/common/workflow.md"
 	],
 	"experimental": { "todo": true },
-	"model": "openai/routine",
+	"model": "openai/lead",
 	"agents": {
-		"build": { "model": "openai/routine" },
+		"build": { "model": "openai/lead" },
 		"general": { "model": "openai/easy" },
-		"explore": { "model": "openai/routine" },
-		"plan": { "model": "openai/hard" },
+		"explore": { "model": "openai/easy" },
+		"plan": { "model": "openai/deep" },
 		"title": {
-			"model": "openai/easy",
+			"model": "openai/routine",
 			"system": "Generate a one-line session title as [context]: sentence. Keep plain text only: no Markdown, no quotation marks, no trailing punctuation. Do not invent details. Do not include secrets, credentials, personal data, or email addresses. Keep it concise and factual."
 		}
 	},
@@ -41,11 +42,7 @@
 						"include": ["reasoning.encrypted_content"]
 					},
 					"cost": [
-						{
-							"input": 0.1,
-							"output": 0.5,
-							"cache": { "read": 0.01, "write": 0.125 }
-						},
+						{ "input": 0.1, "output": 0.5, "cache": { "read": 0.01, "write": 0.125 } },
 						{
 							"tier": { "type": "context", "size": 272000 },
 							"input": 0.2,
@@ -58,7 +55,7 @@
 						"tools": true,
 						"input": ["text", "image", "pdf"],
 						"output": ["text"],
-						"reasoning": { "supported": true, "effort": ["medium"] }
+						"reasoning": { "supported": true, "effort": ["low", "medium", "high"] }
 					}
 				},
 				"easy": {
@@ -67,16 +64,12 @@
 					"family": "gpt-terra",
 					"package": "@opencode/ai/providers/openai",
 					"settings": {
-						"reasoningEffort": "medium",
+						"reasoningEffort": "high",
 						"reasoningSummary": "auto",
 						"include": ["reasoning.encrypted_content"]
 					},
 					"cost": [
-						{
-							"input": 2,
-							"output": 12,
-							"cache": { "read": 0.2, "write": 2.5 }
-						},
+						{ "input": 2, "output": 12, "cache": { "read": 0.2, "write": 2.5 } },
 						{
 							"tier": { "type": "context", "size": 272000 },
 							"input": 4,
@@ -89,12 +82,12 @@
 						"tools": true,
 						"input": ["text", "image", "pdf"],
 						"output": ["text"],
-						"reasoning": { "supported": true, "effort": ["medium"] }
+						"reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh"] }
 					}
 				},
-				"hard": {
-					"modelID": "gpt-6.1-sol",
-					"name": "Planning and review",
+				"lead": {
+					"modelID": "gpt-6.2-sol",
+					"name": "Coordination",
 					"family": "gpt-sol",
 					"package": "@opencode/ai/providers/openai",
 					"settings": {
@@ -103,11 +96,7 @@
 						"include": ["reasoning.encrypted_content"]
 					},
 					"cost": [
-						{
-							"input": 2,
-							"output": 10,
-							"cache": { "read": 0.1, "write": 2.5 }
-						},
+						{ "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
 						{
 							"tier": { "type": "context", "size": 272000 },
 							"input": 4,
@@ -120,7 +109,88 @@
 						"tools": true,
 						"input": ["text", "image", "pdf"],
 						"output": ["text"],
-						"reasoning": { "supported": true, "effort": ["high"] }
+						"reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+					}
+				},
+				"hard": {
+					"modelID": "gpt-6.2-sol",
+					"name": "Planning, task review and complex work",
+					"family": "gpt-sol",
+					"package": "@opencode/ai/providers/openai",
+					"settings": {
+						"reasoningEffort": "high",
+						"reasoningSummary": "auto",
+						"include": ["reasoning.encrypted_content"]
+					},
+					"cost": [
+						{ "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
+						{
+							"tier": { "type": "context", "size": 272000 },
+							"input": 4,
+							"output": 15,
+							"cache": { "read": 0.2, "write": 5 }
+						}
+					],
+					"limit": { "context": 1050000, "input": 922000, "output": 128000 },
+					"capabilities": {
+						"tools": true,
+						"input": ["text", "image", "pdf"],
+						"output": ["text"],
+						"reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+					}
+				},
+				"review": {
+					"modelID": "gpt-6.2-sol",
+					"name": "Final feature review",
+					"family": "gpt-sol",
+					"package": "@opencode/ai/providers/openai",
+					"settings": {
+						"reasoningEffort": "xhigh",
+						"reasoningSummary": "auto",
+						"include": ["reasoning.encrypted_content"]
+					},
+					"cost": [
+						{ "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
+						{
+							"tier": { "type": "context", "size": 272000 },
+							"input": 4,
+							"output": 15,
+							"cache": { "read": 0.2, "write": 5 }
+						}
+					],
+					"limit": { "context": 1050000, "input": 922000, "output": 128000 },
+					"capabilities": {
+						"tools": true,
+						"input": ["text", "image", "pdf"],
+						"output": ["text"],
+						"reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+					}
+				},
+				"deep": {
+					"modelID": "gpt-6.2-sol",
+					"name": "Deep planning",
+					"family": "gpt-sol",
+					"package": "@opencode/ai/providers/openai",
+					"settings": {
+						"reasoningEffort": "max",
+						"reasoningSummary": "auto",
+						"include": ["reasoning.encrypted_content"]
+					},
+					"cost": [
+						{ "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
+						{
+							"tier": { "type": "context", "size": 272000 },
+							"input": 4,
+							"output": 15,
+							"cache": { "read": 0.2, "write": 5 }
+						}
+					],
+					"limit": { "context": 1050000, "input": 922000, "output": 128000 },
+					"capabilities": {
+						"tools": true,
+						"input": ["text", "image", "pdf"],
+						"output": ["text"],
+						"reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
 					}
 				}
 			}
@@ -128,36 +198,16 @@
 		"llama.cpp": {
 			"package": "aisdk:@ai-sdk/openai-compatible",
 			"name": "LM Studio",
-			"settings": {
-				"baseURL": "http://localhost:1234/v1"
-			},
+			"settings": { "baseURL": "http://localhost:1234/v1" },
 			"models": {
-				"google/gemma-4-e4b": {
-					"name": "Gemma 4 E4B 131k",
-					"limit": {
-						"context": 131072,
-						"output": 8192
-					}
-				},
-				"qwen/qwen3.6-35b-a3b": {
-					"name": "Qwen 3.6 35B",
-					"limit": {
-						"context": 262144,
-						"output": 4096
-					}
-				},
-				"qwen/qwythos-9b-claude-mythos-5-1m": {
-					"name": "Qwen Mythos 5 1M"
-				}
+				"google/gemma-4-e4b": { "name": "Gemma 4 E4B 131k", "limit": { "context": 131072, "output": 8192 } },
+				"qwen/qwen3.6-35b-a3b": { "name": "Qwen 3.6 35B", "limit": { "context": 262144, "output": 4096 } },
+				"qwen/qwythos-9b-claude-mythos-5-1m": { "name": "Qwen Mythos 5 1M" }
 			}
 		}
 	},
 	"mcp": {
-		"playwright": {
-			"type": "local",
-			"command": ["npx", "@playwright/mcp@latest"],
-			"enabled": true
-		},
+		"playwright": { "type": "local", "command": ["npx", "@playwright/mcp@latest"], "enabled": true },
 		"codebase-memory-mcp": {
 			"enabled": true,
 			"type": "local",

@@ -11,20 +11,28 @@ const expectedInstructions = readdirSync(join(configRoot, 'rules', 'common'), { 
   .map((file) => resolve(configRoot, 'rules', 'common', file.name))
   .sort()
 
-test('uses the routine alias by default and loads every common rule by explicit path and no language rule', () => {
-  assert.equal(config.model, 'openai/routine')
+test('uses the lead alias by default and loads every common rule by explicit path and no language rule', () => {
+  assert.equal(config.model, 'openai/lead')
   assert.deepEqual(config.instructions, expectedInstructions)
   assert.ok(config.instructions.every((instruction) => instruction.includes(`${sep}rules${sep}common${sep}`)))
   assert.ok(config.instructions.every((instruction) => existsSync(instruction)))
   assert.ok(config.instructions.every((instruction) => !['*', '?', '[', ']'].some((marker) => instruction.includes(marker))))
 })
 
-test('defines routine, easy and hard aliases with valid OpenAI catalogue metadata', () => {
+test('defines routine, easy, lead, hard, review and deep aliases with valid OpenAI catalogue metadata', () => {
   const models = config.providers?.openai?.models
 
   assert.ok(models, 'OpenAI native model aliases are configured')
-  assert.deepEqual(Object.keys(models).sort(), ['easy', 'hard', 'routine'])
-  const aliases = [models.routine, models.easy, models.hard]
+  assert.deepEqual(Object.keys(models).sort(), ['deep', 'easy', 'hard', 'lead', 'review', 'routine'])
+  const aliases = [models.routine, models.easy, models.lead, models.hard, models.review, models.deep]
+  const expectedEffort = new Map([
+    [models.routine, 'medium'],
+    [models.easy, 'high'],
+    [models.lead, 'high'],
+    [models.hard, 'high'],
+    [models.review, 'xhigh'],
+    [models.deep, 'max'],
+  ])
 
   assert.ok(aliases.every((model) => typeof model.modelID === 'string' && model.modelID.length > 0))
   assert.notEqual(models.easy.modelID, models.hard.modelID)
@@ -32,15 +40,15 @@ test('defines routine, easy and hard aliases with valid OpenAI catalogue metadat
   assert.equal(models.routine.settings.reasoningEffort, 'medium')
   assert.equal(models.easy.modelID, 'gpt-6.1-terra')
   assert.equal(models.easy.family, 'gpt-terra')
-  assert.equal(models.easy.settings.reasoningEffort, 'medium')
-  assert.equal(models.hard.settings.reasoningEffort, 'high')
-  assert.deepEqual(models.routine.capabilities.reasoning.effort, ['medium'])
+  assert.equal(models.lead.modelID, models.hard.modelID)
+  assert.equal(models.deep.modelID, models.hard.modelID)
+  assert.equal(models.review.modelID, models.hard.modelID)
   assert.equal(models.routine.name, 'Routine work')
   assert.equal(models.easy.name, 'Bounded work')
 
   for (const model of aliases) {
     assert.equal(model.package, '@opencode/ai/providers/openai')
-    assert.equal(model.settings.reasoningEffort, model === models.hard ? 'high' : 'medium')
+    assert.equal(model.settings.reasoningEffort, expectedEffort.get(model))
     assert.equal(model.capabilities.tools, true)
     assert.ok(['text', 'image', 'pdf'].every((input) => model.capabilities.input.includes(input)))
     assert.ok(model.capabilities.output.includes('text'))
