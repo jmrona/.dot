@@ -3,7 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, test } from 'node:test'
+import { afterEach, beforeEach, test, type TestContext } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { OUTPUT_TAIL_LINES, runChecks, runGate, type GateInput } from './gate.ts'
 
@@ -45,10 +46,38 @@ function processHasExited(marker: string): string {
   return `test -s ${marker} && ! kill -0 "$(cat ${marker})" 2>/dev/null`
 }
 
-beforeEach(() => {
+function controlFirstProofDeadline(t: TestContext, timeoutMs: number): () => void {
+  const scheduleTimeout = globalThis.setTimeout
+  let expire: (() => void) | undefined
+  t.mock.method(globalThis, 'setTimeout', (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]): NodeJS.Timeout => {
+    const timer = scheduleTimeout(callback, delay, ...args)
+    if (delay === timeoutMs && expire === undefined) {
+      expire = () => {
+        clearTimeout(timer)
+        callback(...args)
+      }
+    }
+    return timer
+  })
+  return () => {
+    assert.ok(expire, 'The first proof must schedule its deadline')
+    expire()
+  }
+}
+
+beforeEach((t) => {
+  const inheritedGitEnvironment = Object.entries(process.env).filter(([name]) => name.startsWith('GIT_'))
+  t.after(() => {
+    delete process.env.GIT_CONFIG_GLOBAL
+    delete process.env.GIT_CONFIG_NOSYSTEM
+    Object.assign(process.env, Object.fromEntries(inheritedGitEnvironment))
+  })
+  for (const [name] of inheritedGitEnvironment) delete process.env[name]
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+  process.env.GIT_CONFIG_NOSYSTEM = '1'
   directory = mkdtempSync(join(tmpdir(), 'gate-repo-'))
   scratch = mkdtempSync(join(tmpdir(), 'gate-scratch-'))
-  git('init', '-q')
+  git('init', '-q', '--template=')
   git('config', 'user.name', 'Gate Test')
   git('config', 'user.email', 'gate@example.com')
   writeFileSync(join(directory, 'tracked.txt'), 'one\n')
@@ -150,6 +179,30 @@ test('stops at a failed stage only after draining its commands', async () => {
     unattributed: ['unexpected.txt'],
   })
   assert.deepEqual(readFileSync(join(scratch, 'attempts'), 'utf8').trim().split('\n').sort(), ['failure', 'peer', 'retry', 'retry'])
+})
+
+test('returns the successful result of a staged peer active during timeout termination', async (t) => {
+  const firstActive = scratchPath('first-active')
+  const peerActive = scratchPath('peer-active')
+  const retryStarted = scratchPath('retry-started')
+  const first = `if [ -f ${firstActive} ]; then touch ${retryStarted}; printf retried; else touch ${firstActive}; sleep 4; exit 98; fi`
+  const peer = `
+    (set -C; : > ${peerActive}) 2>/dev/null || { printf 'peer restarted' >&2; exit 99; }
+    ${waitFor(`test -f ${retryStarted}`)}
+    printf survived`
+  const proofTimeoutSeconds = 5
+  const expireFirstProof = controlFirstProofDeadline(t, proofTimeoutSeconds * 1000)
+  const areBothActive = (): boolean => ['first-active', 'peer-active'].every((name) => existsSync(join(scratch, name)))
+
+  const running = runGate(stagedInput([[first, peer]], { proofTimeoutSeconds }))
+  for (let attempt = 0; attempt < 100 && !areBothActive(); attempt += 1) await sleep(10)
+  const bothActive = areBothActive()
+  if (bothActive) expireFirstProof()
+  const { commands } = await running
+
+  assert.ok(bothActive, 'Both proofs must be active before the first deadline fires')
+  assert.deepEqual(commands[0], { command: first, exitCode: 0, outputTail: 'retried' })
+  assert.deepEqual(commands[1], { command: peer, exitCode: 0, outputTail: 'survived' }, 'The staged peer must survive timeout termination and finish before Gate returns')
 })
 
 test('drains a stage when a command cannot be launched', async () => {

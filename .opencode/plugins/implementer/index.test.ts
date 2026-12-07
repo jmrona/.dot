@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -164,7 +164,11 @@ function gitFixture(onCleanup: TestContext['after']): { directory: string; baseS
   const directory = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'implementer-wave-'))
   onCleanup(() => rmSync(directory, { recursive: true, force: true }))
   const git = (...args: string[]): string =>
-    execFileSync('git', args, { cwd: directory, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }).trim()
+    execFileSync('git', args, {
+      cwd: directory,
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    }).trim()
   git('init', '-q', '--template=')
   mkdirSync(join(directory, 'src'))
   writeFileSync(join(directory, 'src/T1.ts'), 'export const original = true\n')
@@ -476,9 +480,10 @@ async function registeredToolFor(t: TestContext): Promise<{
   tool: ToolDefinition
   directory: string
   baseSha: string
+  git: (...args: string[]) => string
   calls: readonly RecordedCall[]
 }> {
-  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const { directory, baseSha, git } = gitFixture((cleanup) => t.after(cleanup))
   const { api, tools, calls } = createFakeApi({ directory, replies: [DONE_REPLY, PASS_REPLY] })
   await registerImplementWave({
     api,
@@ -488,7 +493,7 @@ async function registeredToolFor(t: TestContext): Promise<{
     progressDirectory: createProgressDirectory(),
   }, buildImplementWaveSchemas(Schema as unknown as SchemaModule))
   assert.equal(tools[0]?.name, 'implement_wave')
-  return { tool: tools[0], directory, baseSha, calls }
+  return { tool: tools[0], directory, baseSha, git, calls }
 }
 
 function decodeRegisteredInput(tool: ToolDefinition, input: unknown): unknown {
@@ -501,8 +506,8 @@ function inputWithoutProof(overrides: Record<string, unknown>): Record<string, u
   return { ...input, ...overrides }
 }
 
-function waitForProofMarker(pattern: string): string {
-  return `(attempts=0; until grep -q '${pattern}' src/T1.ts; do [ "$attempts" -lt 100 ] || exit 9; attempts=$((attempts + 1)); sleep 0.02; done)`
+function waitForProofMarker(pattern: string, file: string = 'src/T1.ts'): string {
+  return `(attempts=0; until grep -qs '${pattern}' '${file}'; do [ "$attempts" -lt 100 ] || exit 9; attempts=$((attempts + 1)); sleep 0.02; done)`
 }
 
 test('the registered implement_wave tool verifies a wave with staged proofs', async (t) => {
@@ -535,6 +540,47 @@ test('the registered implement_wave tool verifies a wave with staged proofs', as
     { command: peer, exitCode: 0, outputTail: 'peer' },
     { command: next, exitCode: 0, outputTail: 'next' },
   ])
+})
+
+test('the registered implement_wave tool aborts with the final HEAD after staged proofs', async (t) => {
+  const inheritedGitEnvironment = Object.entries(process.env).filter(([name]) => name.startsWith('GIT_'))
+  t.after(() => {
+    delete process.env.GIT_CONFIG_GLOBAL
+    delete process.env.GIT_CONFIG_NOSYSTEM
+    Object.assign(process.env, Object.fromEntries(inheritedGitEnvironment))
+  })
+  for (const [name] of inheritedGitEnvironment) delete process.env[name]
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+  process.env.GIT_CONFIG_NOSYSTEM = '1'
+  const { tool, directory, baseSha, git } = await registeredToolFor(t)
+  const quotedFixturePath = `'${realpathSync(directory).replaceAll("'", "'\\''")}'`
+  const requireFixture = `test "$(pwd -P)" = ${quotedFixturePath} || { printf 'Proof must run in its fixture\\n' >&2; exit 8; }`
+  const firstPid = '.git/first-proof-pid'
+  const peerReady = '.git/peer-proof-ready'
+  const first = [
+    requireFixture,
+    `printf "%s\\n" "$$" > ${firstPid} || exit 9`,
+    `${waitForProofMarker('^ready$', peerReady)} || exit 9`,
+    'exit 0',
+  ].join('; ')
+  const peer = [
+    requireFixture,
+    `${waitForProofMarker('^[1-9][0-9]*$', firstPid)} || exit 9`,
+    `read -r first_pid < ${firstPid} || exit 9`,
+    'kill -0 "$first_pid" 2>/dev/null || { printf "First proof is not running\\n" >&2; exit 9; }',
+    `printf "ready\\n" > ${peerReady} || exit 9`,
+    'attempts=0; while kill -0 "$first_pid" 2>/dev/null; do [ "$attempts" -lt 100 ] || { printf "First proof did not exit\\n" >&2; exit 9; }; attempts=$((attempts + 1)); sleep 0.02; done',
+    `env -i "PATH=$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C ${quotedFixturePath} --git-dir=.git --work-tree=. -c user.name="Wave Test" -c user.email=wave@example.test commit --allow-empty -qm "Peer proof" || exit 10`,
+  ].join('; ')
+  const decoded = decodeRegisteredInput(tool, inputWithoutProof({ baseSha, proofStages: [[first, peer]] }))
+
+  const result = JSON.parse((await tool.execute(decoded, rootContext())).output)
+  const headSha = git('rev-parse', 'HEAD')
+
+  assert.deepEqual(result.gate.commands.map(({ exitCode }: { exitCode: number | null }) => exitCode), [0, 0], 'Both staged proofs must finish successfully')
+  assert.notEqual(headSha, baseSha, 'The peer proof must move the fixture HEAD')
+  assert.equal(result.status, 'aborted', 'The wave must abort when a staged peer moves HEAD')
+  assert.equal(result.gate.headSha, headSha)
 })
 
 const WRITE_SHELL_MARKER = 'printf unexpected > shell-marker'
