@@ -17,7 +17,7 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
 - `baseSha`: the commit that HEAD must still be at when the wave ends.
 - `dirtyAtBase`: the paths that were already changed before the wave.
 - `models`: a map from each tier name to a model id of the form `provider/id`.
-- `proofCommands`: the shell commands of the gate.
+- exactly one of `proofCommands` or `proofStages`: the shell proofs of the gate.
 - `completed` and `stopped`: the ids of the tasks from earlier waves.
 - `tasks`: each task has `id`, `title`, `brief`, `tier`, `agentType`, `writes`, `dependsOn` and `acceptance`. A task can also have `checks`, an array of shell commands.
 - `reviewTier`: optional. The tier in `models` whose model reviews every task of the wave. Without it, the reviewer uses `openai/hard`.
@@ -37,6 +37,7 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
    - a tier with no model in `models`
    - a `checks` field that is not an array of non-empty strings
    - a `reviewTier` that is empty or has no model in `models`
+   - both proof forms, neither proof form, or an invalid proof plan
 2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It runs the tasks whose dependencies are all in `completed`, up to the hard limit from `rate-guard/config.json`. Without that file, the limit is 2. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
 3. The tool switches the root session to `build` and reads the working directory of the root session. The result field `rootAgentSwitch` reports `switched`, `already-build` or `failed: <message>`. If the root session has no working directory, the tool returns `aborted` with a reason.
 4. The tasks of the wave run in parallel. For each task, the tool creates an implementer child session with the model of the task tier. The prompt holds a subagent preamble, the implementer template, the task fields, the base SHA, a rule against git writes, and the reply format.
@@ -82,7 +83,26 @@ Each task also has `rounds`, `reviews` and `report`. A task with `checks` also h
 
 ### Gate
 
-The gate runs each proof command with `sh -c` in the working directory, one after another. A command that times out after `proofTimeoutSeconds` runs once more. If it times out again, its entry has `exitCode` of `null` and the reason `environment-timeout`. Each entry keeps the last 40 lines of output.
+The orchestrator selects the proofs from the project's requirements. The tool does not infer commands or pillars.
+
+Pass exactly one of `proofCommands` or `proofStages`. `proofCommands` is an array of strings that runs in serial and continues after a normal failure. Use `proofCommands: []` when no shell proofs apply. `proofStages` is a non-empty array of non-empty stages containing non-blank command strings. Stage commands cannot contain NUL bytes.
+
+Commands in a stage run in parallel. The gate waits for all started commands before it skips later stages after a failure. The next stage starts only after every command in the current stage passes. The results follow declared order, not completion order. Use a shared stage only for commands the project documents or verifies as independent. Put dependent commands in different stages, with prerequisites in earlier stages. Keep unknown independence serial.
+
+For example, if `check-alpha` and `check-beta` are independent and `verify-integration` depends on both, the plan can contain:
+
+```json
+{
+  "proofStages": [
+    ["check-alpha", "check-beta"],
+    ["verify-integration"]
+  ]
+}
+```
+
+The gate runs each proof command with `sh -c` in the working directory. Each command that times out after `proofTimeoutSeconds` runs once more. Ordinary failures are not retried. If a command times out again, its entry has `exitCode` of `null` and the reason `environment-timeout`. Each entry keeps the last 40 lines of output.
+
+In staged `proofStages` mode, `gate.commands` contains only attempted commands, including commands that fail or fail to launch, in declared order. Skipped commands have no result. In legacy `proofCommands` mode, a synchronous launch exception can reject the gate without a `gate.commands` response.
 
 The gate then reads `git rev-parse HEAD` and `git status --porcelain -uall`. The gate passes only if all of these hold:
 
@@ -93,7 +113,7 @@ The gate then reads `git rev-parse HEAD` and `git status --porcelain -uall`. The
 The wave status follows from the gate:
 
 - `completed`: the gate passed, or it did not run.
-- `gate-failed`: a proof command failed or a changed path is unattributed. The result lists them in `gate.unattributed`.
+- `gate-failed`: a proof command failed or a changed path is unattributed. `gate.unattributed` contains only unattributed paths.
 - `aborted`: HEAD moved, which means that a subagent committed. The reason says so. A cancelled call also gives `aborted` with the reason `cancelled`, and the gate does not run.
 
 The result holds `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `rootAgentSwitch`.
