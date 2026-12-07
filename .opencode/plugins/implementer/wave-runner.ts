@@ -263,10 +263,13 @@ function markVerified(tasks: WaveResult['tasks']): WaveResult['tasks'] {
 
 function gateInputFor(plan: WaveKind, directory: string): GateInput {
   const { args } = plan
+  const proof = args.proofStages === undefined
+    ? { proofCommands: args.proofCommands }
+    : { proofStages: args.proofStages }
   return {
     directory,
     baseSha: args.baseSha,
-    proofCommands: args.proofCommands,
+    ...proof,
     proofTimeoutSeconds: args.proofTimeoutSeconds ?? DEFAULT_PROOF_TIMEOUT_SECONDS,
     attributablePaths: [...args.dirtyAtBase, ...plan.wave.flatMap((task) => task.writes)],
   }

@@ -12,11 +12,10 @@ export interface WaveTask {
   readonly checks?: readonly string[]
 }
 
-export interface WaveArgs {
+interface WaveSettings {
   readonly baseSha: string
   readonly dirtyAtBase: readonly string[]
   readonly models: Readonly<Record<string, string>>
-  readonly proofCommands: readonly string[]
   readonly completed: readonly string[]
   readonly stopped: readonly string[]
   readonly tasks: readonly WaveTask[]
@@ -25,6 +24,12 @@ export interface WaveArgs {
   readonly checkTimeoutSeconds?: number
   readonly reviewTier?: string
 }
+
+type ProofPlan =
+  | { readonly proofCommands: readonly string[]; readonly proofStages?: never }
+  | { readonly proofStages: readonly (readonly string[])[]; readonly proofCommands?: never }
+
+export type WaveArgs = WaveSettings & ProofPlan
 
 export type WavePlan =
   | { readonly kind: 'invalid'; readonly problem: string }
@@ -51,7 +56,6 @@ const TOP_LEVEL_SHAPE: readonly FieldRule[] = [
   ['baseSha', 'string'],
   ['dirtyAtBase', 'array'],
   ['models', 'object'],
-  ['proofCommands', 'array'],
   ['completed', 'array'],
   ['stopped', 'array'],
   ['tasks', 'array'],
@@ -153,6 +157,46 @@ function findArgsProblem(input: unknown): string | null {
   const topLevelViolation = findShapeViolation(args, TOP_LEVEL_SHAPE)
   if (topLevelViolation) return fieldMessage(`args.${topLevelViolation[0]}`, topLevelViolation[1])
   return findTaskProblem(args.tasks as readonly unknown[]) ?? findTimeoutProblem(args) ?? findReviewTierProblem(args)
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value)) return false
+  for (const member of value) {
+    if (typeof member !== 'string') return false
+  }
+  return true
+}
+
+type ProofPlanResult = ProofPlan | { readonly problem: string }
+
+function parseProofStages(input: unknown): ProofPlanResult {
+  if (!Array.isArray(input)) return { problem: 'args.proofStages must be an array of string arrays.' }
+  if (input.length === 0) return { problem: 'args.proofStages must contain at least one stage.' }
+  const proofStages: (readonly string[])[] = []
+  for (const [stageIndex, stage] of input.entries()) {
+    const stagePath = `args.proofStages[${stageIndex}]`
+    if (!Array.isArray(stage)) return { problem: `${stagePath} must be an array of command strings.` }
+    if (stage.length === 0) return { problem: `${stagePath} must contain at least one command.` }
+    const commands: string[] = []
+    for (const [commandIndex, command] of stage.entries()) {
+      const commandPath = `${stagePath}[${commandIndex}]`
+      if (typeof command !== 'string') return { problem: `${commandPath} must be a command string.` }
+      if (command.trim() === '') return { problem: `${commandPath} must not be blank.` }
+      if (command.includes('\0')) return { problem: `${commandPath} must not contain a NUL byte.` }
+      commands.push(command)
+    }
+    proofStages.push(commands)
+  }
+  return { proofStages }
+}
+
+function parseProofPlan(proofCommands: unknown, proofStages: unknown): ProofPlanResult {
+  if ((proofCommands === undefined) === (proofStages === undefined)) {
+    return { problem: 'Pass exactly one of args.proofCommands or args.proofStages. Use proofCommands: [] when no shell proofs apply.' }
+  }
+  if (proofStages !== undefined) return parseProofStages(proofStages)
+  if (isStringArray(proofCommands)) return { proofCommands }
+  return { problem: 'args.proofCommands must be an array of strings. Pass an empty array when no shell proofs apply.' }
 }
 
 function indexById(tasks: readonly WaveTask[]): ReadonlyMap<string, WaveTask> {
@@ -267,7 +311,13 @@ function selectWave(args: WaveArgs, maxWaveSize: number): WavePlan {
 export function planWave(input: unknown, maxWaveSize: number = DEFAULT_MAX_WAVE_SIZE): WavePlan {
   const argsProblem = findArgsProblem(input)
   if (argsProblem) return { kind: 'invalid', problem: argsProblem }
-  const args = input as WaveArgs
+  const { proofCommands, proofStages, ...settings } = input as WaveSettings & {
+    readonly proofCommands?: unknown
+    readonly proofStages?: unknown
+  }
+  const proof = parseProofPlan(proofCommands, proofStages)
+  if ('problem' in proof) return { kind: 'invalid', problem: proof.problem }
+  const args: WaveArgs = { ...settings, ...proof }
   const planProblem = findPlanProblem(args)
   if (planProblem) return { kind: 'invalid', problem: planProblem }
   return selectWave(args, maxWaveSize)

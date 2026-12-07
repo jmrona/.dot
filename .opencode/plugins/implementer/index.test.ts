@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { after, test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 
+import { Schema } from 'effect'
+
 import implementerPlugin, {
   buildImplementWaveSchemas,
   DEFAULT_CHILD_TIMEOUT_SECONDS,
@@ -17,8 +19,10 @@ import implementerPlugin, {
   type ImplementWaveContext,
   type ImplementWaveDependencies,
   type ImplementerApi,
+  type SchemaModule,
+  type ToolDefinition,
 } from './index.ts'
-import type { GateInput, GateResult } from './gate.ts'
+import { runGate, type GateInput, type GateResult } from './gate.ts'
 import type { WaveProgress } from './progress.ts'
 import { createSlotSemaphore } from '../rate-guard/semaphore.ts'
 
@@ -31,14 +35,6 @@ interface FakeApiOptions {
   readonly failures?: Readonly<Record<string, string>>
   readonly replies?: readonly string[]
   readonly directory?: string | null
-}
-
-interface RegisteredTool {
-  readonly name: string
-  readonly description: string
-  readonly input: unknown
-  readonly output: unknown
-  readonly execute: (args: unknown, ctx: ImplementWaveContext) => Promise<unknown>
 }
 
 const DONE_REPLY = fenced({ status: 'DONE', summary: 'ok', tddEvidence: 'red to green', concerns: [], environmentFailures: [] })
@@ -63,7 +59,7 @@ function validInput(overrides: Record<string, unknown> = {}): Record<string, unk
 
 function createFakeApi(options: FakeApiOptions = {}) {
   const calls: RecordedCall[] = []
-  const tools: RegisteredTool[] = []
+  const tools: ToolDefinition[] = []
   const replies = [...(options.replies ?? [])]
   const childReplies = new Map<string, string>()
   const record = async (method: string, args: unknown): Promise<void> => {
@@ -99,7 +95,7 @@ function createFakeApi(options: FakeApiOptions = {}) {
     tool: {
       hook: async () => undefined,
       transform: async (callback) => {
-        callback({ add: (tool) => tools.push(tool as RegisteredTool) })
+        callback({ add: (tool) => tools.push(tool) })
       },
     },
   }
@@ -474,6 +470,205 @@ test('the registered implement_wave tool delegates to executeImplementWave', asy
   const output = (await tools[0].execute({ baseSha: 5 }, rootContext())) as { metadata: { status: string } }
 
   assert.equal(output.metadata.status, 'invalid-args')
+})
+
+async function registeredToolFor(t: TestContext): Promise<{
+  tool: ToolDefinition
+  directory: string
+  baseSha: string
+  calls: readonly RecordedCall[]
+}> {
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const { api, tools, calls } = createFakeApi({ directory, replies: [DONE_REPLY, PASS_REPLY] })
+  await registerImplementWave({
+    api,
+    semaphore: createSlotSemaphore(2, async () => true),
+    prompts: await readPromptTemplates(PROMPT_TEMPLATE_DIRECTORY),
+    runGate,
+    progressDirectory: createProgressDirectory(),
+  }, buildImplementWaveSchemas(Schema as unknown as SchemaModule))
+  assert.equal(tools[0]?.name, 'implement_wave')
+  return { tool: tools[0], directory, baseSha, calls }
+}
+
+function decodeRegisteredInput(tool: ToolDefinition, input: unknown): unknown {
+  assert.ok(Schema.isSchema(tool.input))
+  return Schema.decodeUnknownSync(tool.input as Schema.Decoder<unknown>)(input)
+}
+
+function inputWithoutProof(overrides: Record<string, unknown>): Record<string, unknown> {
+  const { proofCommands, ...input } = validInput()
+  return { ...input, ...overrides }
+}
+
+function waitForProofMarker(pattern: string): string {
+  return `(attempts=0; until grep -q '${pattern}' src/T1.ts; do [ "$attempts" -lt 100 ] || exit 9; attempts=$((attempts + 1)); sleep 0.02; done)`
+}
+
+test('the registered implement_wave tool verifies a wave with staged proofs', async (t) => {
+  const { tool, baseSha } = await registeredToolFor(t)
+  const [task] = validInput().tasks as object[]
+  const check = 'printf checked'
+  const waitForPid = (proof: 'first' | 'peer'): string =>
+    `${waitForProofMarker(`^${proof} [1-9][0-9]*$`)} || exit 9`
+  const first = `${waitForPid('peer')}; printf "first %s\\n" "$$" >> src/T1.ts; sleep 0.2; printf first`
+  const peer = `printf "peer %s\\n" "$$" > src/T1.ts; ${waitForPid('first')}; sleep 0.4; printf peer`
+  const next = [
+    waitForPid('first'),
+    '{ read -r peer_label peer_pid && read -r first_label first_pid; } < src/T1.ts || exit 10',
+    'if kill -0 "$peer_pid" 2>/dev/null || kill -0 "$first_pid" 2>/dev/null; then printf "An earlier proof is still running"; exit 11; fi',
+    'printf next',
+  ].join('; ')
+  const input = inputWithoutProof({ baseSha, tasks: [{ ...task, checks: [check] }], proofStages: [[first, peer], [next]] })
+  let decoded: unknown
+  assert.doesNotThrow(() => { decoded = decodeRegisteredInput(tool, input) }, 'The registered schema must accept staged proofs without proofCommands')
+
+  const output = await tool.execute(decoded, rootContext())
+  const result = JSON.parse(output.output)
+
+  assert.equal(output.metadata.status, 'completed', result.gate?.commands[2]?.outputTail)
+  assert.equal(result.tasks.T1.state, 'verified')
+  assert.deepEqual(result.tasks.T1.reviews, [{ verdict: 'PASS', findings: [] }])
+  assert.deepEqual(result.tasks.T1.checks, [{ passed: true, commands: [{ command: check, exitCode: 0, outputTail: 'checked' }] }])
+  assert.deepEqual(result.gate.commands, [
+    { command: first, exitCode: 0, outputTail: 'first' },
+    { command: peer, exitCode: 0, outputTail: 'peer' },
+    { command: next, exitCode: 0, outputTail: 'next' },
+  ])
+})
+
+const WRITE_SHELL_MARKER = 'printf unexpected > shell-marker'
+
+async function assertRegisteredProofRejection(
+  t: TestContext,
+  proof: Record<string, unknown>,
+  problem: RegExp,
+  schemaProblem?: RegExp,
+): Promise<void> {
+  const { tool, directory, baseSha, calls } = await registeredToolFor(t)
+  const [task] = validInput().tasks as object[]
+  const input = inputWithoutProof({ baseSha, tasks: [{ ...task, checks: [WRITE_SHELL_MARKER] }], ...proof })
+
+  if (schemaProblem !== undefined) assert.throws(() => decodeRegisteredInput(tool, input), schemaProblem)
+  const decoded = schemaProblem === undefined ? decodeRegisteredInput(tool, input) : input
+  const output = await tool.execute(decoded, rootContext())
+  const result = JSON.parse(output.output)
+
+  assert.equal(result.status, 'invalid-args', 'The planner must reject the proof plan before starting the wave')
+  assert.match(result.problem, problem)
+  assert.deepEqual(calls, [])
+  assert.equal(existsSync(join(directory, 'shell-marker')), false)
+}
+
+for (const { name, proof } of [
+  { name: 'both proof forms', proof: { proofCommands: ['true'], proofStages: [['true']] } },
+  { name: 'neither proof form', proof: {} },
+]) {
+  test(`the registered implement_wave tool rejects ${name} before effects`, async (t) => {
+    await assertRegisteredProofRejection(t, proof, /Pass exactly one of args\.proofCommands or args\.proofStages/)
+  })
+}
+
+test('the registered implement_wave tool rejects an empty staged plan before effects', async (t) => {
+  await assertRegisteredProofRejection(t, { proofStages: [] }, /args\.proofStages must contain at least one stage/)
+})
+
+test('the registered implement_wave tool rejects an empty proof stage before effects', async (t) => {
+  await assertRegisteredProofRejection(t, { proofStages: [['true'], []] }, /args\.proofStages\[1\] must contain at least one command/)
+})
+
+test('the registered implement_wave tool rejects a blank staged command before effects', async (t) => {
+  await assertRegisteredProofRejection(t, { proofStages: [['true', ' \n\t']] }, /args\.proofStages\[0\]\[1\] must not be blank/)
+})
+
+test('the registered implement_wave tool rejects a staged command containing a NUL byte before effects', async (t) => {
+  await assertRegisteredProofRejection(
+    t,
+    { proofStages: [[WRITE_SHELL_MARKER], ['true', 'printf bad\0command']] },
+    /args\.proofStages\[1\]\[1\] must not contain a NUL byte/,
+  )
+})
+
+test('the registered implement_wave tool pinpoints a non-string staged command', async (t) => {
+  await assertRegisteredProofRejection(
+    t,
+    { proofStages: [['true'], ['true', 5]] },
+    /args\.proofStages\[1\]\[1\] must be a command string/,
+    /Expected string, got 5\s+at \["proofStages"\]\[1\]\[1\]/,
+  )
+})
+
+test('the registered implement_wave tool rejects a non-array staged plan before effects', async (t) => {
+  await assertRegisteredProofRejection(
+    t,
+    { proofStages: WRITE_SHELL_MARKER },
+    /args\.proofStages must be an array of string arrays/,
+    /at \["proofStages"\]$/,
+  )
+})
+
+test('the registered implement_wave tool rejects a non-array proof stage before effects', async (t) => {
+  await assertRegisteredProofRejection(
+    t,
+    { proofStages: [[WRITE_SHELL_MARKER], 'true'] },
+    /args\.proofStages\[1\] must be an array of command strings/,
+    /at \["proofStages"\]\[1\]$/,
+  )
+})
+
+test('the registered implement_wave tool rejects a non-string legacy proof before effects', async (t) => {
+  await assertRegisteredProofRejection(
+    t,
+    { proofCommands: [WRITE_SHELL_MARKER, 5] },
+    /args\.proofCommands must be an array of strings/,
+    /Expected string, got 5\s+at \["proofCommands"\]\[1\]/,
+  )
+})
+
+test('the registered implement_wave tool verifies a wave with an empty legacy proof list', async (t) => {
+  const { tool, baseSha } = await registeredToolFor(t)
+  const decoded = decodeRegisteredInput(tool, validInput({ baseSha, proofCommands: [] }))
+
+  const output = await tool.execute(decoded, rootContext())
+  const result = JSON.parse(output.output)
+
+  assert.equal(result.tasks.T1.state, 'verified')
+  assert.deepEqual(result.gate.commands, [])
+})
+
+test('the registered implement_wave tool continues legacy serial proofs after a normal failure', async (t) => {
+  const { tool, directory, baseSha } = await registeredToolFor(t)
+  const first = [
+    'printf "first %s\\n" "$$" > src/T1.ts',
+    `${waitForProofMarker('^next checked$')} || :`,
+    'printf "first leaving\\n" >> src/T1.ts',
+    'printf failed',
+    'exit 7',
+  ].join('; ')
+  const next = [
+    `${waitForProofMarker('^first [1-9][0-9]*$')} || exit 9`,
+    'read -r first_label first_pid < src/T1.ts || exit 10',
+    'printf "next started\\n" >> src/T1.ts',
+    'first_running=0; kill -0 "$first_pid" 2>/dev/null && first_running=1',
+    'printf "next checked\\n" >> src/T1.ts',
+    'if [ "$first_running" -eq 1 ]; then printf "The first legacy proof is still running"; exit 11; fi',
+    'printf continued',
+  ].join('; ')
+  const blank = ' \t'
+  const decoded = decodeRegisteredInput(tool, validInput({ baseSha, proofCommands: [first, next, blank] }))
+
+  const output = await tool.execute(decoded, rootContext())
+  const result = JSON.parse(output.output)
+
+  assert.equal(output.metadata.status, 'gate-failed')
+  assert.equal(result.tasks.T1.state, 'reviewed')
+  assert.deepEqual(result.gate.commands, [
+    { command: first, exitCode: 7, outputTail: 'failed' },
+    { command: next, exitCode: 0, outputTail: 'continued' },
+    { command: blank, exitCode: 0, outputTail: '' },
+  ])
+  const proofMarkers = await readFile(join(directory, 'src/T1.ts'), 'utf8')
+  assert.match(proofMarkers, /^first leaving\nnext started$/m, 'The next proof started before the first reached its exit')
 })
 
 test('the default export is the implementer plugin', () => {
