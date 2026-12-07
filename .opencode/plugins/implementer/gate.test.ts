@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
@@ -11,12 +11,38 @@ let directory = ''
 let scratch = ''
 let baseSha = ''
 
+type GateSettings = Pick<GateInput, 'directory' | 'baseSha' | 'proofTimeoutSeconds' | 'attributablePaths'>
+
 function git(...args: string[]): string {
   return execFileSync('git', args, { cwd: directory, encoding: 'utf8' }).trim()
 }
 
-function input(overrides: Partial<GateInput> = {}): GateInput {
-  return { directory, baseSha, proofCommands: ['true'], proofTimeoutSeconds: 5, attributablePaths: [], ...overrides }
+function gateSettings(): GateSettings {
+  return { directory, baseSha, proofTimeoutSeconds: 5, attributablePaths: [] }
+}
+
+function input(overrides: Partial<GateSettings & { readonly proofCommands: readonly string[] }> = {}): GateInput {
+  return { ...gateSettings(), proofCommands: ['true'], ...overrides }
+}
+
+function stagedInput(proofStages: readonly (readonly string[])[], overrides: Partial<GateSettings> = {}): GateInput {
+  return { ...gateSettings(), ...overrides, proofStages }
+}
+
+function scratchPath(name: string): string {
+  return `'${join(scratch, name).replaceAll("'", "'\\''")}'`
+}
+
+function waitFor(condition: string, timeoutExitCode: number = 97): string {
+  return `attempts=0; until ${condition}; do [ "$attempts" -lt 100 ] || exit ${timeoutExitCode}; attempts=$((attempts + 1)); sleep 0.02; done`
+}
+
+function recordPid(marker: string): string {
+  return `printf '%s\\n' "$$" > ${marker}`
+}
+
+function processHasExited(marker: string): string {
+  return `test -s ${marker} && ! kill -0 "$(cat ${marker})" 2>/dev/null`
 }
 
 beforeEach(() => {
@@ -37,9 +63,108 @@ afterEach(() => {
 })
 
 test('runs every proof command in order even after an earlier one fails', async () => {
-  const result = await runGate(input({ proofCommands: ['false', 'true', 'exit 3'] }))
-  assert.deepEqual(result.commands.map((entry) => entry.exitCode), [1, 0, 3])
-  assert.deepEqual(result.commands.map((entry) => entry.command), ['false', 'true', 'exit 3'])
+  const firstPid = scratchPath('first-pid')
+  const secondStarted = scratchPath('second-started')
+  const first = `${recordPid(firstPid)}; ${waitFor(`test -f ${secondStarted}`, 1)}; exit 2`
+  const second = `touch ${secondStarted}; ${processHasExited(firstPid)}`
+  const proofCommands = [first, second, 'exit 3']
+  const result = await runGate(input({ proofCommands }))
+  assert.deepEqual(result.commands.map((entry) => entry.exitCode), [1, 0, 3], 'Legacy proof commands must not overlap')
+  assert.deepEqual(result.commands.map((entry) => entry.command), proofCommands)
+})
+
+test('returns staged results in declaration order despite overlapping commands finishing out of order', async () => {
+  const firstPid = scratchPath('first-pid')
+  const secondPid = scratchPath('second-pid')
+  const first = `${recordPid(firstPid)}; ${waitFor(processHasExited(secondPid))}; echo first`
+  const second = `${waitFor(`test -s ${firstPid}`)}; echo second; ${recordPid(secondPid)}`
+  const next = `${processHasExited(firstPid)} && echo next`
+
+  const result = await runGate(stagedInput([[first, second], [next]]))
+
+  assert.deepEqual(result.commands, [
+    { command: first, exitCode: 0, outputTail: 'first' },
+    { command: second, exitCode: 0, outputTail: 'second' },
+    { command: next, exitCode: 0, outputTail: 'next' },
+  ])
+  assert.equal(result.passed, true)
+})
+
+test('waits for a later-declared peer to exit before starting the next stage', async () => {
+  const firstPid = scratchPath('first-pid')
+  const peerPid = scratchPath('peer-pid')
+  const nextStartedEarly = scratchPath('next-started-early')
+  const first = `${waitFor(`test -s ${peerPid}`)}; ${recordPid(firstPid)}`
+  const peer = `${recordPid(peerPid)}; ${waitFor(processHasExited(firstPid))}; ${waitFor(`test -f ${nextStartedEarly}`, 0)}`
+  const next = `${processHasExited(peerPid)} || { touch ${nextStartedEarly}; exit 1; }`
+
+  const result = await runGate(stagedInput([[first, peer], [next]]))
+
+  assert.deepEqual(result.commands.map(({ exitCode }) => exitCode), [0, 0, 0], 'The next stage must wait for the later-declared peer to exit')
+})
+
+test('fails a clean staged gate when one proof exits non-zero', async () => {
+  const result = await runGate(stagedInput([['true'], ['true', 'exit 7']]))
+
+  assert.equal(result.headMoved, false)
+  assert.deepEqual(result.unattributed, [])
+  assert.deepEqual(result.commands.map(({ exitCode }) => exitCode), [0, 0, 7])
+  assert.equal(result.passed, false)
+})
+
+test('stops at a failed stage only after draining its commands', async () => {
+  const attempts = scratchPath('attempts')
+  const failedPid = scratchPath('failed-pid')
+  const retryStarted = scratchPath('retry-started')
+  const failed = `${waitFor(`test -f ${retryStarted}`)}; echo failure >> ${attempts}; echo failed >&2; ${recordPid(failedPid)}; exit 7`
+  const retry = `echo retry >> ${attempts}
+    if [ -f ${retryStarted} ]; then
+      ${waitFor(processHasExited(failedPid))}
+      echo changed > tracked.txt
+      touch unexpected.txt
+      echo recovered
+    else
+      touch ${retryStarted}
+      sleep 10
+    fi`
+  const peer = `echo peer >> ${attempts}; echo succeeded`
+  const skipped = `touch ${scratchPath('skipped')}`
+
+  const result = await runGate(stagedInput([[failed, retry, peer], [skipped]], {
+    baseSha: '0'.repeat(baseSha.length),
+    attributablePaths: ['tracked.txt'],
+    proofTimeoutSeconds: 1.5,
+  }))
+
+  assert.equal(existsSync(join(scratch, 'skipped')), false, 'Gate started a later stage after a failure')
+  assert.deepEqual(result, {
+    passed: false,
+    headMoved: true,
+    headSha: baseSha,
+    commands: [
+      { command: failed, exitCode: 7, outputTail: 'failed' },
+      { command: retry, exitCode: 0, outputTail: 'recovered' },
+      { command: peer, exitCode: 0, outputTail: 'succeeded' },
+    ],
+    changedPaths: ['tracked.txt', 'unexpected.txt'],
+    unattributed: ['unexpected.txt'],
+  })
+  assert.deepEqual(readFileSync(join(scratch, 'attempts'), 'utf8').trim().split('\n').sort(), ['failure', 'peer', 'retry', 'retry'])
+})
+
+test('drains a stage when a command cannot be launched', async () => {
+  const invalid = 'echo \0'
+  const peer = 'echo changed > peer.txt'
+
+  const result = await runGate(stagedInput([[invalid, peer], ['echo skipped']]))
+
+  assert.equal(result.passed, false)
+  assert.deepEqual(result.commands.map(({ command, exitCode }) => ({ command, exitCode })), [
+    { command: invalid, exitCode: null },
+    { command: peer, exitCode: 0 },
+  ])
+  assert.match(result.commands[0]?.outputTail ?? '', /null bytes/)
+  assert.deepEqual(result.unattributed, ['peer.txt'])
 })
 
 test('runs proof commands inside the given directory', async () => {

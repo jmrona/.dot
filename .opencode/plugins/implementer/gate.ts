@@ -1,7 +1,18 @@
 import { execFile, spawn } from 'node:child_process'
 
 export const OUTPUT_TAIL_LINES = 40
-export interface GateInput { readonly directory: string; readonly baseSha: string; readonly proofCommands: readonly string[]; readonly proofTimeoutSeconds: number; readonly attributablePaths: readonly string[] }
+interface GateSettings {
+  readonly directory: string
+  readonly baseSha: string
+  readonly proofTimeoutSeconds: number
+  readonly attributablePaths: readonly string[]
+}
+
+export type GateInput = GateSettings & (
+  | { readonly proofCommands: readonly string[]; readonly proofStages?: never }
+  | { readonly proofStages: readonly (readonly string[])[]; readonly proofCommands?: never }
+)
+
 export interface GateCommandResult { readonly command: string; readonly exitCode: number | null; readonly outputTail: string; readonly reason?: 'environment-timeout' }
 export interface GateResult { readonly passed: boolean; readonly headMoved: boolean; readonly headSha: string; readonly commands: readonly GateCommandResult[]; readonly changedPaths: readonly string[]; readonly unattributed: readonly string[] }
 
@@ -51,6 +62,15 @@ async function runProofCommand(command: string, directory: string, timeoutSecond
   return { command, exitCode: run.exitCode, outputTail }
 }
 
+async function runStageCommand(command: string, directory: string, timeoutSeconds: number): Promise<GateCommandResult> {
+  try {
+    return await runProofCommand(command, directory, timeoutSeconds)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { command, exitCode: null, outputTail: lastLines(message) }
+  }
+}
+
 function git(directory: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile('git', args, { cwd: directory, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
@@ -77,11 +97,23 @@ export async function runChecks(input: ChecksInput): Promise<readonly GateComman
   return results
 }
 
-export async function runGate(input: GateInput): Promise<GateResult> {
+async function runGateCommands(input: GateInput): Promise<readonly GateCommandResult[]> {
+  const { directory, proofTimeoutSeconds } = input
   const commands: GateCommandResult[] = []
-  for (const command of input.proofCommands) {
-    commands.push(await runProofCommand(command, input.directory, input.proofTimeoutSeconds))
+  if (input.proofStages === undefined) {
+    for (const command of input.proofCommands) commands.push(await runProofCommand(command, directory, proofTimeoutSeconds))
+    return commands
   }
+  for (const stage of input.proofStages) {
+    const results = await Promise.all(stage.map((command) => runStageCommand(command, directory, proofTimeoutSeconds)))
+    for (const result of results) commands.push(result)
+    if (results.some((result) => result.exitCode !== 0)) break
+  }
+  return commands
+}
+
+export async function runGate(input: GateInput): Promise<GateResult> {
+  const commands = await runGateCommands(input)
   const headSha = (await git(input.directory, ['rev-parse', 'HEAD'])).trim()
   const status = await git(input.directory, ['status', '--porcelain', '-uall'])
   const changedPaths = status.split('\n').filter((line) => line !== '').map(bareChangedPath)
