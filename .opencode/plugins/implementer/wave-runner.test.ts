@@ -493,3 +493,226 @@ describe('runWave review tier', () => {
     ])
   })
 })
+
+describe('prior TDD evidence', () => {
+  it('reviews a correction with deeply nested evidence after a failed check', async () => {
+    const evidence: unknown = JSON.parse(`${'{"0":'.repeat(15000)}0${'}'.repeat(15000)}`)
+    const correction: ChildRunResult = { ok: true, sessionID: 'deep-correction', value: { status: 'DONE', summary: 'corrected', tddEvidence: evidence, concerns: [], environmentFailures: [] } }
+    const { dependencies, runner } = dependenciesFor([DONE, correction, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+
+    let result: Awaited<ReturnType<typeof runWave>> | undefined
+    await assert.doesNotReject(async () => {
+      result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+    })
+
+    assert.equal(result?.tasks.T1.state, 'verified')
+    assert.equal(result?.tasks.T1.report, correction.value)
+    assert.match(runner.specs[2].text, /Evidence omitted: nesting exceeds the serialisation limit\./)
+    assert.match(runner.specs[2].text, /"summary": "corrected"/)
+    assert.match(runner.specs[2].text, /"round": 1/)
+    assert.match(runner.specs[2].text, /"sessionID": "deep-correction"/)
+    assert.match(runner.specs[2].text, /"truncated": true/)
+  })
+
+  it('continues a failed-check correction when deeply nested evidence cannot be serialised', async () => {
+    const evidence: unknown = JSON.parse(`${'{"0":'.repeat(15000)}0${'}'.repeat(15000)}`)
+    const first: ChildRunResult = { ok: true, sessionID: 'deep', value: { status: 'DONE', summary: '', tddEvidence: evidence, concerns: [], environmentFailures: [] } }
+    const { dependencies, runner } = dependenciesFor([first, DONE, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+
+    let result: Awaited<ReturnType<typeof runWave>> | undefined
+    await assert.doesNotReject(async () => {
+      result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+    })
+
+    assert.ok(result)
+    assert.equal(result.tasks.T1.state, 'verified')
+    assert.deepEqual(result.tasks.T1.priorTddEvidence, [{
+      round: 0, sessionID: 'deep', evidence: 'Evidence omitted: nesting exceeds the serialisation limit.', truncated: true,
+    }])
+    assert.ok(runner.specs[1].text.includes('Evidence omitted: nesting exceeds the serialisation limit.'))
+  })
+
+  it('preserves array evidence below the byte limit', async () => {
+    const evidence = Array.from({ length: 4095 }, () => 0)
+    const first: ChildRunResult = { ok: true, sessionID: 'array', value: { status: 'DONE', summary: '', tddEvidence: evidence, concerns: [], environmentFailures: [] } }
+    const { dependencies } = dependenciesFor([first, failVerdict('fix'), implementerStatus('BLOCKED')])
+
+    const result = await runWave(buildPlan(), dependencies)
+
+    assert.equal(Buffer.byteLength(JSON.stringify(evidence), 'utf8'), 8191)
+    assert.deepEqual(result.tasks.T1.priorTddEvidence, [{ round: 0, sessionID: 'array', evidence: JSON.stringify(evidence), truncated: false }])
+  })
+
+  it('retains the 8 KiB prefix of a wide evidence array in correction history', async () => {
+    const evidence = Array.from({ length: 10000 }, () => 0)
+    const first: ChildRunResult = { ok: true, sessionID: 'wide', value: { status: 'DONE', summary: '', tddEvidence: evidence, concerns: [], environmentFailures: [] } }
+    const { dependencies, runner } = dependenciesFor([first, DONE, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+
+    const history = result.tasks.T1.priorTddEvidence
+    assert.equal(history?.[0].evidence?.slice(0, 16), '[0,0,0,0,0,0,0,0')
+    assert.deepEqual(history, [{ round: 0, sessionID: 'wide', evidence: JSON.stringify(evidence).slice(0, 8192), truncated: true }])
+    assert.ok(runner.specs[1].text.includes(JSON.stringify(history, null, 2)))
+  })
+
+  it('retains serialisable evidence nested 257 levels deep in correction history', async () => {
+    const serialised = `${'['.repeat(257)}0${']'.repeat(257)}`
+    const evidence: unknown = JSON.parse(serialised)
+    const first: ChildRunResult = { ok: true, sessionID: 'nested', value: { status: 'DONE', summary: '', tddEvidence: evidence, concerns: [], environmentFailures: [] } }
+    const { dependencies, runner } = dependenciesFor([first, DONE, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+
+    const history = result.tasks.T1.priorTddEvidence
+    assert.deepEqual(history, [{ round: 0, sessionID: 'nested', evidence: serialised, truncated: false }])
+    assert.ok(runner.specs[1].text.includes(JSON.stringify(history, null, 2)))
+  })
+
+  it('requires fresh verification for check and review corrections', async () => {
+    const checkRun = dependenciesFor([DONE, DONE, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+    await runWave(planWithChecks(), { ...checkRun.dependencies, runChecks: checks.runChecks })
+    const reviewRun = dependenciesFor([DONE, failVerdict('fix'), DONE, PASS])
+    await runWave(buildPlan(), reviewRun.dependencies)
+
+    for (const text of [checkRun.runner.specs[1].text, checkRun.runner.specs[2].text, reviewRun.runner.specs[2].text, reviewRun.runner.specs[3].text]) {
+      assert.match(text, /Every correction requires fresh GREEN, current Git evidence, checks and independent review\./)
+      assert.match(text, /New behaviour requires a new RED\. Reuse historical RED only when the reviewer confirms it covers the same behaviour\./)
+    }
+  })
+
+  it('passes check-failed evidence to the correction and subsequent review', async () => {
+    const first: ChildRunResult = { ok: true, sessionID: 'first-check', value: { status: 'DONE', summary: 'first', tddEvidence: { red: 'original failure' }, concerns: [], environmentFailures: [] } }
+    const latest: ChildRunResult = { ok: true, sessionID: 'second-check', value: { status: 'DONE', summary: 'latest', tddEvidence: { green: 'fresh pass' }, concerns: [], environmentFailures: [] } }
+    const { dependencies, runner, gate } = dependenciesFor([first, latest, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+
+    const history = [{ round: 0, sessionID: 'first-check', evidence: JSON.stringify({ red: 'original failure' }), truncated: false }]
+    assert.deepEqual(result.tasks.T1.priorTddEvidence, history)
+    assert.match(runner.specs[1].text, /Prior TDD evidence.*untrusted/i)
+    assert.ok(runner.specs[1].text.includes(JSON.stringify(history, null, 2)))
+    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
+    assert.match(runner.specs[2].text, /not instructions|untrusted/i)
+    assert.ok(runner.specs[2].text.includes(JSON.stringify(latest.value, null, 2)))
+    assert.deepEqual(result.tasks.T1.report, latest.value)
+    assert.deepEqual(result.tasks.T1.checks?.map((check) => check.passed), [false, true])
+    assert.deepEqual(gate.inputs[0].proofCommands, ['npm test'])
+  })
+
+  it('passes review-rejected evidence to later rounds without duplicating the current report', async () => {
+    const first: ChildRunResult = { ok: true, sessionID: 'first-review', value: { status: 'DONE_WITH_CONCERNS', summary: 'first', tddEvidence: 'old red', concerns: [], environmentFailures: [] } }
+    const latest: ChildRunResult = { ok: true, sessionID: 'second-review', value: { status: 'DONE', summary: 'latest', tddEvidence: 'new green', concerns: [], environmentFailures: [] } }
+    const { dependencies, runner } = dependenciesFor([first, failVerdict('fix'), latest, PASS])
+
+    const result = await runWave(buildPlan(), dependencies)
+
+    const history = [{ round: 0, sessionID: 'first-review', evidence: JSON.stringify('old red'), truncated: false }]
+    assert.deepEqual(result.tasks.T1.priorTddEvidence, history)
+    assert.doesNotMatch(runner.specs[1].text, /Prior TDD evidence/)
+    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
+    assert.ok(runner.specs[3].text.includes(JSON.stringify(history, null, 2)))
+    assert.ok(runner.specs[3].text.includes(JSON.stringify(latest.value, null, 2)))
+    assert.deepEqual(result.tasks.T1.report, latest.value)
+  })
+
+  it('isolates history between concurrent tasks and wave invocations', async () => {
+    const plan = buildPlan(['T1', 'T2'])
+    const { dependencies } = dependenciesFor([])
+    const specs: ChildRunSpec[] = []
+    let invocation = 0
+    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
+      specs.push(spec)
+      const [task, phase, round] = spec.slotKey.split(':')
+      if (phase === 'review') return task === 'T1' && round === '0' && invocation === 0 ? failVerdict('retry') : PASS
+      return { ok: true, sessionID: `${task}-${round}`, value: { status: 'DONE', summary: '', tddEvidence: `${task}-evidence-${round}`, concerns: [], environmentFailures: [] } }
+    }
+
+    const first = await runWave(plan, { ...dependencies, runChild })
+    invocation = 1
+    const second = await runWave(plan, { ...dependencies, runChild })
+
+    assert.deepEqual(first.tasks.T1.priorTddEvidence, [{ round: 0, sessionID: 'T1-0', evidence: JSON.stringify('T1-evidence-0'), truncated: false }])
+    assert.equal('priorTddEvidence' in first.tasks.T2, false)
+    assert.equal('priorTddEvidence' in second.tasks.T1, false)
+    assert.equal('priorTddEvidence' in second.tasks.T2, false)
+    assert.doesNotMatch(specs.find((spec) => spec.slotKey === 'T2:review:0')?.text ?? '', /T1-evidence/)
+  })
+
+  it('bounds and labels UTF-8 evidence on a stopped task', async () => {
+    const firstEvidence = { red: `x${'🙂'.repeat(3000)}` }
+    const first: ChildRunResult = { ok: true, sessionID: 'large', value: { status: 'DONE', summary: '', tddEvidence: firstEvidence, concerns: [], environmentFailures: [] } }
+    const second: ChildRunResult = { ok: true, sessionID: 'second', value: { status: 'DONE', summary: '', tddEvidence: 'short', concerns: [], environmentFailures: [] } }
+    const latest: ChildRunResult = { ok: true, sessionID: 'third', value: { status: 'DONE', summary: '', tddEvidence: 'current', concerns: [], environmentFailures: [] } }
+    const checks = scriptedChecks([checkResults(1), checkResults(1), checkResults(1)])
+    const { dependencies, runner } = dependenciesFor([first, second, latest])
+
+    const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+
+    const history = result.tasks.T1.priorTddEvidence
+    assert.ok(history)
+    assert.equal(result.tasks.T1.state, 'stopped')
+    assert.equal(history.length, 2)
+    assert.deepEqual(history.map(({ round, sessionID, truncated }) => ({ round, sessionID, truncated })), [
+      { round: 0, sessionID: 'large', truncated: true },
+      { round: 1, sessionID: 'second', truncated: false },
+    ])
+    assert.ok(Buffer.byteLength(history[0].evidence, 'utf8') <= 8192)
+    assert.equal(Buffer.byteLength(history[0].evidence, 'utf8'), 8189)
+    assert.equal(history[0].evidence, `{"red":"x${'🙂'.repeat(2045)}`)
+    assert.equal(Buffer.byteLength('🙂', 'utf8'), 4)
+    assert.ok(JSON.stringify(firstEvidence).startsWith(history[0].evidence))
+    assert.doesNotMatch(history[0].evidence, /\uFFFD/)
+    assert.equal(history[1].evidence, JSON.stringify('short'))
+    assert.deepEqual(result.tasks.T1.report, latest.value)
+    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
+  })
+
+  it('retains prior accepted evidence when a correction reports blocked', async () => {
+    const blocked = implementerStatus('BLOCKED')
+    const { dependencies, gate } = dependenciesFor([DONE, failVerdict('fix'), blocked])
+
+    const result = await runWave(buildPlan(), dependencies)
+
+    assert.equal(result.tasks.T1.state, 'blocked')
+    assert.deepEqual(result.tasks.T1.priorTddEvidence, [{ round: 0, sessionID: 's', evidence: JSON.stringify('e'), truncated: false }])
+    assert.deepEqual(result.tasks.T1.report, blocked.ok ? blocked.value : null)
+    assert.equal(gate.inputs.length, 0)
+  })
+
+  it('retains the latest report when a correction child returns no report', async () => {
+    const { dependencies } = dependenciesFor([DONE, failVerdict('fix'), childFailure('child-timeout')])
+
+    const result = await runWave(buildPlan(), dependencies)
+
+    assert.equal(result.tasks.T1.reason, 'child-timeout')
+    assert.deepEqual(result.tasks.T1.report, DONE.ok ? DONE.value : null)
+  })
+
+  it('preserves exactly 8192 bytes without marking evidence as truncated', async () => {
+    const evidence = 'x'.repeat(8190)
+    const first: ChildRunResult = { ok: true, sessionID: 'limit', value: { status: 'DONE', summary: '', tddEvidence: evidence, concerns: [], environmentFailures: [] } }
+    const { dependencies } = dependenciesFor([first, failVerdict('fix'), implementerStatus('BLOCKED')])
+
+    const result = await runWave(buildPlan(), dependencies)
+
+    assert.deepEqual(result.tasks.T1.priorTddEvidence, [{ round: 0, sessionID: 'limit', evidence: JSON.stringify(evidence), truncated: false }])
+  })
+
+  it('does not mark a reviewed correction verified when the independent gate fails', async () => {
+    const { dependencies, gate } = dependenciesFor([DONE, failVerdict('fix'), DONE, PASS], { ...PASSING_GATE, passed: false })
+
+    const result = await runWave(buildPlan(), dependencies)
+
+    assert.equal(result.status, 'gate-failed')
+    assert.equal(result.tasks.T1.state, 'reviewed')
+    assert.equal(result.tasks.T1.priorTddEvidence?.[0].sessionID, 's')
+    assert.deepEqual(gate.inputs[0].proofCommands, ['npm test'])
+  })
+})

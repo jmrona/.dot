@@ -33,7 +33,7 @@ interface RecordedCall {
 
 interface FakeApiOptions {
   readonly failures?: Readonly<Record<string, string>>
-  readonly replies?: readonly string[]
+  readonly replies?: readonly string[] | ((prompt: string) => string)
   readonly directory?: string | null
 }
 
@@ -60,7 +60,7 @@ function validInput(overrides: Record<string, unknown> = {}): Record<string, unk
 function createFakeApi(options: FakeApiOptions = {}) {
   const calls: RecordedCall[] = []
   const tools: ToolDefinition[] = []
-  const replies = [...(options.replies ?? [])]
+  const replies = typeof options.replies === 'function' ? [] : [...(options.replies ?? [])]
   const childReplies = new Map<string, string>()
   const record = async (method: string, args: unknown): Promise<void> => {
     calls.push({ method, args })
@@ -84,7 +84,10 @@ function createFakeApi(options: FakeApiOptions = {}) {
         childReplies.set(id, replies.shift() ?? '')
         return { id }
       },
-      prompt: (input) => record('session.prompt', input),
+      prompt: (input) => {
+        if (typeof options.replies === 'function') childReplies.set(input.sessionID, options.replies(input.text))
+        return record('session.prompt', input)
+      },
       wait: (input) => record('session.wait', input),
       context: async ({ sessionID }) => [
         { type: 'assistant', content: [{ type: 'text', text: childReplies.get(sessionID) }] },
@@ -395,10 +398,11 @@ test('executeImplementWave completes a full wave with a verified task', async ()
 })
 
 test('executeImplementWave returns identical JSON text as output and content', async () => {
-  const { output } = await runWaveToResult({ replies: [DONE_REPLY, PASS_REPLY] })
+  const { output, result } = await runWaveToResult({ replies: [DONE_REPLY, PASS_REPLY] })
 
   assert.equal(output.content, output.output)
-  assert.equal(output.output, JSON.stringify(JSON.parse(output.output), null, 2))
+  assert.equal(output.output, JSON.stringify(result, null, 2))
+  assert.equal(result.tasks.T1.report.tddEvidence, 'red to green')
 })
 
 test('executeImplementWave stops a slow child after childTimeoutSeconds from the arguments', async () => {
@@ -476,7 +480,7 @@ test('the registered implement_wave tool delegates to executeImplementWave', asy
   assert.equal(output.metadata.status, 'invalid-args')
 })
 
-async function registeredToolFor(t: TestContext): Promise<{
+async function registeredToolFor(t: TestContext, replies: FakeApiOptions['replies'] = [DONE_REPLY, PASS_REPLY]): Promise<{
   tool: ToolDefinition
   directory: string
   baseSha: string
@@ -484,7 +488,7 @@ async function registeredToolFor(t: TestContext): Promise<{
   calls: readonly RecordedCall[]
 }> {
   const { directory, baseSha, git } = gitFixture((cleanup) => t.after(cleanup))
-  const { api, tools, calls } = createFakeApi({ directory, replies: [DONE_REPLY, PASS_REPLY] })
+  const { api, tools, calls } = createFakeApi({ directory, replies })
   await registerImplementWave({
     api,
     semaphore: createSlotSemaphore(2, async () => true),
@@ -509,6 +513,48 @@ function inputWithoutProof(overrides: Record<string, unknown>): Record<string, u
 function waitForProofMarker(pattern: string, file: string = 'src/T1.ts'): string {
   return `(attempts=0; until grep -qs '${pattern}' '${file}'; do [ "$attempts" -lt 100 ] || exit 9; attempts=$((attempts + 1)); sleep 0.02; done)`
 }
+
+test('the registered implement_wave tool marks only overly deep latest TDD evidence as omitted', async (t) => {
+  const depth = 10_000
+  const evidence = `${'['.repeat(depth)}0${']'.repeat(depth)}`
+  const report = { status: 'DONE_WITH_CONCERNS', summary: 'corrected', concerns: ['follow-up'], environmentFailures: ['initial timeout'] }
+  const correctionReply = `\`\`\`json\n${JSON.stringify(report).slice(0, -1)},"tddEvidence":${evidence}}\n\`\`\``
+  const siblingEvidence = { red: ['previous failure'], green: 'x'.repeat(9000) }
+  const siblingReport = { status: 'DONE', summary: 'sibling', tddEvidence: siblingEvidence, concerns: [], environmentFailures: [] }
+  const { tool, baseSha } = await registeredToolFor(t, (prompt) => {
+    if (prompt.includes('## Task under review')) return PASS_REPLY
+    if (prompt.includes('\nId: T2\n')) return fenced(siblingReport)
+    return prompt.includes('## Correction round') ? correctionReply : DONE_REPLY
+  })
+  const input = twoTaskInput(baseSha, { proofCommands: ['printf proved'] })
+  const [task, sibling] = input.tasks as object[]
+  const check = 'grep -qs "^corrected$" src/T1.ts || { printf "corrected\\n" >> src/T1.ts; printf "needs correction"; exit 1; }; printf "correction verified"'
+  const decoded = decodeRegisteredInput(tool, { ...input, tasks: [{ ...task, checks: [check] }, sibling] })
+
+  const execution = tool.execute(decoded, rootContext())
+  await assert.doesNotReject(execution)
+  const output = await execution
+  const result = JSON.parse(output.output)
+
+  const { tddEvidence, ...returnedReport } = result.tasks.T1.report
+  assert.equal(tddEvidence.omitted, true)
+  assert.match(tddEvidence.reason, /nesting.*serialisation limit.*Use a shallower evidence structure/)
+  assert.deepEqual(returnedReport, report)
+  assert.deepEqual(result.tasks.T2.report, siblingReport)
+  assert.equal(output.content, output.output)
+  assert.equal(output.output, JSON.stringify(result, null, 2))
+  assert.equal(output.metadata.status, 'completed')
+  assert.equal(result.status, 'completed')
+  assert.equal(result.tasks.T1.state, 'verified')
+  assert.deepEqual(result.tasks.T1.reviews, [{ verdict: 'PASS', findings: [] }])
+  assert.deepEqual(result.tasks.T1.checks, [
+    { passed: false, commands: [{ command: check, exitCode: 1, outputTail: 'needs correction' }] },
+    { passed: true, commands: [{ command: check, exitCode: 0, outputTail: 'correction verified' }] },
+  ])
+  assert.deepEqual(result.tasks.T1.priorTddEvidence.map(({ evidence }: { evidence: string }) => JSON.parse(evidence)), ['red to green'])
+  assert.equal(result.gate.passed, true)
+  assert.deepEqual(result.gate.commands, [{ command: 'printf proved', exitCode: 0, outputTail: 'proved' }])
+})
 
 test('the registered implement_wave tool verifies a wave with staged proofs', async (t) => {
   const { tool, baseSha } = await registeredToolFor(t)

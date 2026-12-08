@@ -9,7 +9,7 @@ import { createChildSessionRunner, type ChildSessionApi } from './child-session.
 import { runGate, type GateInput, type GateResult } from './gate.ts'
 import { clearProgressFiles, createProgressRecorder, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
 import { DEFAULT_MAX_WAVE_SIZE, planWave, type WavePlan } from './wave-plan.ts'
-import { runWave, type PromptTemplates } from './wave-runner.ts'
+import { runWave, type PromptTemplates, type WaveResult } from './wave-runner.ts'
 
 export const HARD_MODEL = 'openai/hard'
 export const DEFAULT_CHILD_TIMEOUT_SECONDS = 1800
@@ -18,6 +18,10 @@ export const PROGRESS_DIRECTORY = fileURLToPath(new URL('./progress/', import.me
 
 const TEXT_BLOCK_OPENING = '```text\n'
 const BLOCK_INDENT = /^ {4}/
+const OMITTED_TDD_EVIDENCE = {
+  omitted: true,
+  reason: 'TDD evidence nesting exceeds the JSON serialisation limit. Use a shallower evidence structure.',
+} as const
 
 function childPromptBody(template: string, fileName: string): string {
   const start = template.lastIndexOf(TEXT_BLOCK_OPENING)
@@ -90,8 +94,31 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function toOutput(result: Record<string, unknown> & { status: string }): ImplementWaveOutput {
-  const text = JSON.stringify(result, null, 2)
+function exceedsSerialisationDepth(error: unknown): boolean {
+  return error instanceof RangeError && /^Maximum call stack size exceeded\.?$/.test(error.message)
+}
+
+function serialiseWaveResult(result: WaveResult & { readonly rootAgentSwitch: string }): string {
+  try {
+    return JSON.stringify(result, null, 2)
+  } catch (error: unknown) {
+    if (!exceedsSerialisationDepth(error)) throw error
+    const tasks = { ...result.tasks }
+    for (const [id, outcome] of Object.entries(result.tasks)) {
+      if (outcome.report === null) continue
+      try {
+        const report = { tddEvidence: outcome.report.tddEvidence }
+        JSON.stringify({ tasks: { [id]: { report } } }, null, 2)
+      } catch (probeError: unknown) {
+        if (!exceedsSerialisationDepth(probeError)) throw probeError
+        tasks[id] = { ...outcome, report: { ...outcome.report, tddEvidence: OMITTED_TDD_EVIDENCE } }
+      }
+    }
+    return JSON.stringify({ ...result, tasks }, null, 2)
+  }
+}
+
+function toOutput(result: Record<string, unknown> & { status: string }, text: string = JSON.stringify(result, null, 2)): ImplementWaveOutput {
   return { output: text, content: text, metadata: { status: result.status } }
 }
 
@@ -166,8 +193,8 @@ async function executeWave(
   if (directory === undefined) {
     return toOutput({ status: 'aborted', reason: MISSING_DIRECTORY_REASON, rootAgentSwitch })
   }
-  const result = await runPlannedWave(dependencies, plan, context, directory)
-  return toOutput({ ...result, rootAgentSwitch })
+  const result = { ...(await runPlannedWave(dependencies, plan, context, directory)), rootAgentSwitch }
+  return toOutput(result, serialiseWaveResult(result))
 }
 
 export async function executeImplementWave(
