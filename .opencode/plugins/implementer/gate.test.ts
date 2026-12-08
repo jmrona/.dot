@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import childProcess, { execFileSync, spawnSync, type ChildProcess, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test, type TestContext } from 'node:test'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises'
 
 import { OUTPUT_TAIL_LINES, runChecks, runGate, type GateCommandResult, type GateInput } from './gate.ts'
+import { createWaveTimings } from './wave-timings.ts'
 
 let directory = ''
 let scratch = ''
@@ -115,27 +118,62 @@ function controlFirstProofDeadline(t: TestContext, timeoutMs: number): () => voi
   }
 }
 
-function observeDiagnosticGit(t: TestContext): { head: ChildProcess | undefined; statusCompleted: Promise<boolean> } {
-  const { promise: statusCompleted, resolve: recordStatusExit } = Promise.withResolvers<boolean>()
-  const state: { head: ChildProcess | undefined; statusCompleted: Promise<boolean> } = { head: undefined, statusCompleted }
-  const { execFile } = childProcess
+type GitCallback = (error: ExecFileException | null, stdout: string, stderr: string) => void
+
+function mockGitExec(
+  t: TestContext, run: (args: readonly string[], options: ExecFileOptionsWithStringEncoding, callback: GitCallback) => ChildProcess,
+): void {
   const spy = t.mock.method(childProcess, 'execFile', (
-    file: string, args: readonly string[], options: ExecFileOptionsWithStringEncoding,
-    callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
+    file: string, args: readonly string[], options: ExecFileOptionsWithStringEncoding, callback: GitCallback,
   ): ChildProcess => {
-    const child = execFile(file, args, options, callback)
-    if (file === 'git' && args[0] === 'rev-parse') state.head = child
-    if (file === 'git' && args[0] === 'status') {
-      child.once('close', (code: number | null): void => recordStatusExit(code === 0))
-    }
-    return child
+    assert.equal(file, 'git')
+    return run(args, options, callback)
   })
   syncBuiltinESMExports()
-  t.after(() => {
+  t.after((): void => {
     spy.mock.restore()
     syncBuiltinESMExports()
   })
-  return state
+}
+
+function blockGitStatusOnExclude(): string {
+  const info = join(directory, '.git', 'info')
+  mkdirSync(info, { recursive: true })
+  const exclude = join(info, 'exclude')
+  execFileSync('mkfifo', [exclude])
+  return exclude
+}
+
+async function waitForGitStatusCollection(status: ChildProcess, tracePath: string, signal: AbortSignal): Promise<ChildProcess | undefined> {
+  while (!signal.aborted && status.pid !== undefined && status.exitCode === null && status.signalCode === null) {
+    const trace = await readFile(tracePath, 'utf8')
+    const entered = trace.split('\n').some((line): boolean =>
+      line.includes('"event":"region_enter"') && line.includes('"category":"status"') && line.includes('"label":"worktrees"'))
+    if (entered) return status
+  }
+  return undefined
+}
+
+function observeGitStatusCollection(t: TestContext): Promise<ChildProcess | undefined> {
+  const { promise, resolve } = Promise.withResolvers<ChildProcess | undefined>()
+  const tracePath = join(scratch, 'git-status-trace.jsonl')
+  writeFileSync(tracePath, '')
+  const { execFile } = childProcess
+  mockGitExec(t, (args, options, callback): ChildProcess => {
+    if (args[0] !== 'status') return execFile('git', args, options, callback)
+    const env = { ...process.env, ...options.env, GIT_TRACE2_EVENT: tracePath }
+    const child = execFile('git', args, { ...options, env }, callback)
+    resolve(waitForGitStatusCollection(child, tracePath, t.signal))
+    t.after(async (): Promise<void> => {
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+      child.ref()
+      const exited = once(child, 'exit')
+      child.kill('SIGTERM')
+      await exited
+    })
+    return child
+  })
+  return promise
 }
 
 function holdDiagnosticBudget(t: TestContext): () => boolean {
@@ -159,16 +197,23 @@ function holdDiagnosticBudget(t: TestContext): () => boolean {
 
 beforeEach((t) => {
   const inheritedGitEnvironment = Object.entries(process.env).filter(([name]) => name.startsWith('GIT_'))
+  const inheritedHomeEnvironment = Object.entries({ HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME })
   t.after(() => {
     delete process.env.GIT_CONFIG_GLOBAL
     delete process.env.GIT_CONFIG_NOSYSTEM
     Object.assign(process.env, Object.fromEntries(inheritedGitEnvironment))
+    for (const [name, value] of inheritedHomeEnvironment) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
   })
   for (const [name] of inheritedGitEnvironment) delete process.env[name]
   process.env.GIT_CONFIG_GLOBAL = '/dev/null'
   process.env.GIT_CONFIG_NOSYSTEM = '1'
   directory = mkdtempSync(join(tmpdir(), 'gate-repo-'))
   scratch = mkdtempSync(join(tmpdir(), 'gate-scratch-'))
+  process.env.HOME = scratch
+  process.env.XDG_CONFIG_HOME = scratch
   git('init', '-q', '--template=')
   git('config', 'user.name', 'Gate Test')
   git('config', 'user.email', 'gate@example.com')
@@ -400,6 +445,252 @@ test('marks the head as moved and fails when HEAD differs from the base', async 
   assert.equal(result.headMoved, true)
   assert.equal(result.headSha, git('rev-parse', 'HEAD'))
   assert.equal(result.passed, false)
+})
+
+test('returns a cancelled Gate without starting Git when already cancelled', async (t): Promise<void> => {
+  const reads: string[][] = []
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    reads.push([...args])
+    queueMicrotask((): void => callback(null, baseSha, ''))
+    return new childProcess.ChildProcess()
+  })
+  const timings: string[] = []
+  const startTiming = ({ phase }: { phase: string }): (() => void) => {
+    timings.push(phase)
+    return (): void => {}
+  }
+
+  const result = await runGate({ ...input(), signal: AbortSignal.abort(), startTiming })
+
+  assert.deepEqual(reads, [], 'An already-cancelled Gate must not start Git')
+  assert.deepEqual(timings, [], 'An already-cancelled Gate must not record a Git phase')
+  assert.deepEqual(result, {
+    reason: 'cancelled', passed: false, commands: [], headSha: null, headMoved: null, changedPaths: null, unattributed: null,
+  })
+})
+
+test('includes synchronous HEAD startup in ordinary Git timing', async (t): Promise<void> => {
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const timings = createWaveTimings()
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    const isHead = args[0] === 'rev-parse'
+    if (isHead) now += 25
+    queueMicrotask((): void => callback(null, isHead ? `${baseSha}\n` : '', ''))
+    return new childProcess.ChildProcess()
+  })
+
+  await runGate({ ...input({ proofCommands: [] }), startTiming: timings.start })
+
+  const gitTiming = timings.result().phases.find((phase) => phase.phase === 'gate-git' && phase.mode === 'ordinary')
+  assert.equal(gitTiming?.durationMs, 25, 'Ordinary Git timing must include synchronous HEAD startup')
+})
+
+test('does not launch ordinary Git when its timing callback cancels Gate', async (t): Promise<void> => {
+  const controller = new AbortController()
+  const reads: string[][] = []
+  const gitOutcomes: string[] = []
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    reads.push([...args])
+    queueMicrotask((): void => callback(null, `${baseSha}\n`, ''))
+    return new childProcess.ChildProcess()
+  })
+
+  const result = await runGate({
+    ...input({ proofCommands: [] }), signal: controller.signal,
+    startTiming: (identity): ((outcome: string) => void) => {
+      if (identity.phase === 'gate-git' && identity.mode === 'ordinary') controller.abort()
+      return (outcome): void => { gitOutcomes.push(outcome) }
+    },
+  })
+
+  assert.deepEqual(reads, [], 'Gate must not launch Git after cancellation inside the timing callback')
+  assert.deepEqual(gitOutcomes, ['cancelled'])
+  assert.equal(result.reason, 'cancelled')
+})
+
+test('cancels an in-flight ordinary HEAD read without waiting for Git', async (t): Promise<void> => {
+  const child = Object.assign(new childProcess.ChildProcess(), { pid: 12345 })
+  const kill = t.mock.method(child, 'kill', (_signal?: NodeJS.Signals): boolean => true)
+  const { promise: headStarted, resolve: holdHead } = Promise.withResolvers<GitCallback>()
+  const reads: string[][] = []
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    reads.push([...args])
+    if (args[0] === 'rev-parse') holdHead(callback)
+    else queueMicrotask((): void => callback(null, '', ''))
+    return child
+  })
+  const controller = new AbortController()
+  const gitOutcomes: string[] = []
+  const running = runGate({
+    ...input({ proofCommands: [] }), signal: controller.signal,
+    startTiming: ({ phase }) => (outcome): void => {
+      if (phase === 'gate-git') gitOutcomes.push(outcome)
+    },
+  })
+  const completeHead = await headStarted
+
+  controller.abort()
+  const observation = await Promise.race([running, nextTurn('still waiting' as const)])
+  completeHead(null, baseSha, '')
+  await running
+
+  assert.notEqual(observation, 'still waiting', 'Gate must return before the cancelled Git callback')
+  assert.deepEqual(kill.mock.calls.map(({ arguments: args }) => args), [['SIGTERM']])
+  assert.deepEqual(reads, [['rev-parse', 'HEAD']])
+  assert.deepEqual(gitOutcomes, ['cancelled'])
+  assert.deepEqual(observation, {
+    reason: 'cancelled', passed: false, commands: [], headSha: null, headMoved: null, changedPaths: null, unattributed: null,
+  })
+})
+
+test('retains completed HEAD evidence when cancellation prevents ordinary status', async (t): Promise<void> => {
+  const controller = new AbortController()
+  const reads: string[][] = []
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    reads.push([...args])
+    queueMicrotask((): void => {
+      callback(null, `${baseSha}\n`, '')
+      controller.abort()
+    })
+    return new childProcess.ChildProcess()
+  })
+  const proof = 'printf retained'
+
+  const result = await runGate({ ...input({ proofCommands: [proof], baseSha: '0'.repeat(baseSha.length) }), signal: controller.signal })
+
+  assert.deepEqual(reads, [['rev-parse', 'HEAD']], 'Cancellation after HEAD must prevent status from starting')
+  assert.deepEqual(result, {
+    reason: 'cancelled', passed: false, headSha: baseSha, headMoved: true, changedPaths: null, unattributed: null,
+    commands: [{ command: proof, exitCode: 0, outputTail: 'retained' }],
+  })
+})
+
+test('retains HEAD while cancelling an in-flight ordinary status read', async (t): Promise<void> => {
+  const completedHead = Object.assign(new childProcess.ChildProcess(), { pid: 123, exitCode: 0 })
+  const pendingStatus = Object.assign(new childProcess.ChildProcess(), { pid: 456 })
+  const killHead = t.mock.method(completedHead, 'kill', (_signal?: NodeJS.Signals): boolean => true)
+  const killStatus = t.mock.method(pendingStatus, 'kill', (_signal?: NodeJS.Signals): boolean => true)
+  const { promise: statusStarted, resolve: holdStatus } = Promise.withResolvers<GitCallback>()
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    if (args[0] === 'rev-parse') {
+      queueMicrotask((): void => callback(null, `${baseSha}\n`, ''))
+      return completedHead
+    }
+    holdStatus(callback)
+    return pendingStatus
+  })
+  const controller = new AbortController()
+  const gitOutcomes: string[] = []
+  const running = runGate({
+    ...input({ proofCommands: [] }), signal: controller.signal,
+    startTiming: ({ phase }) => (outcome): void => {
+      if (phase === 'gate-git') gitOutcomes.push(outcome)
+    },
+  }).catch((error: Error): string => error.message)
+  const completeStatus = await statusStarted
+
+  controller.abort()
+  const observation = await Promise.race([running, nextTurn('still waiting' as const)])
+  completeStatus(new Error('late status failure'), '', '')
+  await running
+
+  assert.notEqual(observation, 'still waiting', 'Gate must return before the cancelled status callback')
+  assert.equal(killHead.mock.callCount(), 0, 'The completed HEAD child must not be signalled')
+  assert.deepEqual(killStatus.mock.calls.map(({ arguments: args }) => args), [['SIGTERM']])
+  assert.deepEqual(gitOutcomes, ['cancelled'])
+  assert.deepEqual(observation, {
+    reason: 'cancelled', passed: false, commands: [], headSha: baseSha, headMoved: false, changedPaths: null, unattributed: null,
+  })
+})
+
+test('releases the Git index lock after cancelling ordinary status', { timeout: 10_000 }, async (t): Promise<void> => {
+  const tracked = join(directory, 'tracked.txt')
+  const lock = join(directory, '.git', 'index.lock')
+  utimesSync(tracked, 1, 1)
+  const exclude = blockGitStatusOnExclude()
+  const controller = new AbortController()
+  const collectionStarted = observeGitStatusCollection(t)
+  const running = runGate({ ...input({ proofCommands: [] }), signal: controller.signal })
+  const status = await Promise.race([collectionStarted, running.then((): undefined => undefined)])
+  assert.ok(status?.pid, 'Git status must start collecting changes before cancellation')
+  assert.ok(existsSync(lock), 'Git status must hold the index lock before cancellation')
+
+  const exited = once(status, 'exit', { signal: t.signal })
+  controller.abort()
+  status.ref()
+  const [result] = await Promise.all([running, exited])
+
+  assert.equal(result.reason, 'cancelled')
+  assert.equal(existsSync(lock), false, 'Cancelled Git status left the index lock behind')
+  assert.equal(status.signalCode, 'SIGTERM', 'Git status must exit by SIGTERM rather than completing naturally')
+  rmSync(exclude)
+  writeFileSync(tracked, 'two\n')
+  git('add', '--', 'tracked.txt')
+  assert.equal(git('diff', '--cached', '--name-only'), 'tracked.txt')
+})
+
+test('retains completed status evidence on ordinary Git cancellation', async (t): Promise<void> => {
+  const controller = new AbortController()
+  mockGitExec(t, (args, _options, callback): ChildProcess => {
+    queueMicrotask((): void => {
+      if (args[0] === 'rev-parse') callback(null, `${baseSha}\n`, '')
+      else {
+        callback(null, ' M tracked.txt\n?? untracked.txt\n', '')
+        controller.abort()
+      }
+    })
+    return new childProcess.ChildProcess()
+  })
+  const gitOutcomes: string[] = []
+  const result = await runGate({
+    ...input({ proofCommands: [], attributablePaths: ['tracked.txt'] }), signal: controller.signal,
+    startTiming: ({ phase }) => (outcome): void => {
+      if (phase === 'gate-git') gitOutcomes.push(outcome)
+    },
+  })
+
+  assert.equal(result.reason, 'cancelled', 'Completed status must not conceal cancellation')
+  assert.equal(result.passed, false)
+  assert.deepEqual(result.changedPaths, ['tracked.txt', 'untracked.txt'])
+  assert.deepEqual(result.unattributed, ['untracked.txt'])
+  assert.deepEqual(gitOutcomes, ['cancelled'])
+})
+
+test('retains completed Git evidence when its finish callback cancels Gate', async (): Promise<void> => {
+  const controller = new AbortController()
+  writeFileSync(join(directory, 'tracked.txt'), 'two\n')
+  writeFileSync(join(directory, 'untracked.txt'), '')
+
+  const result = await runGate({
+    ...input({ proofCommands: [], attributablePaths: ['tracked.txt'] }), signal: controller.signal,
+    startTiming: (identity): (() => void) => (): void => {
+      if (identity.phase === 'gate-git' && identity.mode === 'ordinary') controller.abort()
+    },
+  })
+
+  assert.equal(result.reason, 'cancelled', 'The Git finish callback must not conceal cancellation')
+  assert.equal(result.passed, false)
+  assert.equal(result.headSha, baseSha)
+  assert.equal(result.headMoved, false)
+  assert.deepEqual(result.changedPaths, ['tracked.txt', 'untracked.txt'])
+  assert.deepEqual(result.unattributed, ['untracked.txt'])
+})
+
+test('retains HEAD when the Git failure finish callback cancels Gate', async (): Promise<void> => {
+  const controller = new AbortController()
+  writeFileSync(join(directory, '.git', 'index'), 'invalid index\n')
+
+  const result = await runGate({
+    ...input({ proofCommands: [] }), signal: controller.signal,
+    startTiming: (identity): ((outcome: string) => void) => (outcome): void => {
+      if (identity.phase === 'gate-git' && identity.mode === 'ordinary' && outcome === 'failure') controller.abort()
+    },
+  }).catch((error: unknown): never => assert.fail(`Cancellation during the Git failure callback must not reject Gate: ${String(error)}`))
+
+  assert.deepEqual(result, {
+    reason: 'cancelled', passed: false, commands: [], headSha: baseSha, headMoved: false, changedPaths: null, unattributed: null,
+  })
 })
 
 test('records an environment timeout after a command times out twice', async () => {
@@ -669,16 +960,16 @@ test('drains an active staged peer after the unsafe proof closes admission', asy
   assert.equal(existsSync(join(scratch, 'next-stage')), false)
 })
 
-test('retains status when a stalled HEAD read exceeds the unsafe Gate diagnostic budget', async (t) => {
-  const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
-  const wrapper = join(scratch, 'git')
-  writeFileSync(wrapper, `#!/bin/sh\nif [ "$1" = rev-parse ]; then exec sleep 10; fi\nexec ${shellQuote(gitPath)} "$@"\n`)
-  chmodSync(wrapper, 0o700)
-  const originalPath = process.env.PATH
-  t.after(() => { process.env.PATH = originalPath })
-  process.env.PATH = `${scratch}:${originalPath}`
+test('reports the diagnostic deadline when the unsafe HEAD read stalls', async (t): Promise<void> => {
   writeFileSync(join(directory, 'status-marker.txt'), '')
-  const diagnostics = observeDiagnosticGit(t)
+  const { promise: headStarted, resolve: observeHead } = Promise.withResolvers<ChildProcess>()
+  const { execFile } = childProcess
+  mockGitExec(t, (args, options, callback): ChildProcess => {
+    if (!args.includes('rev-parse')) return execFile('git', args, options, callback)
+    const child = execFile('sleep', ['10'], options, callback)
+    observeHead(child)
+    return child
+  })
   const expireBudget = holdDiagnosticBudget(t)
   const command = `sleep 4 & ${recordPid(scratchPath('leader'))}; echo inherited`
 
@@ -691,29 +982,27 @@ test('retains status when a stalled HEAD read exceeds the unsafe Gate diagnostic
   const running = runGate({ ...input({ proofCommands: [command] }), signal: controller.signal, startTiming })
   const leaderExited = await waitForCondition(() => leaderHasExited('leader'))
   controller.abort()
-  const statusCompleted = await Promise.race([
-    diagnostics.statusCompleted, running.then(() => false), sleep(5000, false, { ref: false }),
-  ])
-  const { head } = diagnostics
+  const head = await Promise.race([headStarted, running.then((): undefined => undefined)])
   const headWasStalled = head?.pid !== undefined && head.exitCode === null && head.signalCode === null
   const expired = expireBudget()
   const result = await running
 
   assert.ok(leaderExited, 'The proof leader must exit before cancellation')
-  assert.ok(statusCompleted, 'Git status must complete while HEAD is stalled')
-  assert.ok(headWasStalled, 'HEAD must still be running after Git status closes')
+  assert.ok(headWasStalled, 'HEAD must be running before the diagnostic budget expires')
   assert.ok(expired, 'The unsafe Git diagnostic budget must be 1000 ms')
+  assert.equal(head?.killed, true, 'The stalled diagnostic child must be terminated')
   assert.equal(result.reason, 'shell-cleanup-unconfirmed')
   assert.equal(result.headSha, null)
   assert.equal(result.headMoved, null)
-  assert.match(result.gitErrors?.head ?? '', /git rev-parse HEAD.*timed out/)
-  assert.deepEqual(result.changedPaths, ['status-marker.txt'])
-  assert.equal(result.gitErrors?.status, undefined)
+  assert.match(result.gitErrors?.head ?? '', /git --no-pager rev-parse HEAD.*timed out/)
+  assert.equal(result.changedPaths, null)
+  assert.equal(result.unattributed, null)
+  assert.match(result.gitErrors?.status ?? '', /status was omitted because shell cleanup was not confirmed/)
   assert.equal(result.commands[0]?.reason, 'shell-cleanup-unconfirmed')
   assert.deepEqual(diagnosticOutcomes, ['timeout'])
 })
 
-test('keeps the unsafe proof result when neither diagnostic Git read succeeds', async () => {
+test('keeps the unsafe proof result when the diagnostic HEAD read fails', async (): Promise<void> => {
   const proof = 'sleep 2 & echo inherited'
   const result = await runGate(input({ directory: scratch, proofCommands: [proof], proofTimeoutSeconds: 0.1 }))
 
@@ -722,12 +1011,12 @@ test('keeps the unsafe proof result when neither diagnostic Git read succeeds', 
   assert.equal(result.headMoved, null)
   assert.equal(result.changedPaths, null)
   assert.equal(result.unattributed, null)
-  assert.match(result.gitErrors?.head ?? '', /git rev-parse HEAD failed/)
-  assert.match(result.gitErrors?.status ?? '', /git status --porcelain -uall failed/)
+  assert.match(result.gitErrors?.head ?? '', /git --no-pager rev-parse HEAD failed/)
+  assert.match(result.gitErrors?.status ?? '', /status was omitted because shell cleanup was not confirmed/)
   assert.deepEqual(result.commands, [{ command: proof, exitCode: null, outputTail: 'inherited', reason: 'shell-cleanup-unconfirmed' }])
 })
 
-test('retains moved HEAD when only unsafe Git status fails', async (): Promise<void> => {
+test('retains moved HEAD when unsafe Git status is omitted', async (): Promise<void> => {
   git('commit', '--allow-empty', '-qm', 'Move fixture HEAD')
   const finalHead = git('rev-parse', 'HEAD')
   writeFileSync(join(directory, '.git', 'index'), 'invalid index\n')
@@ -736,27 +1025,37 @@ test('retains moved HEAD when only unsafe Git status fails', async (): Promise<v
 
   const result = await runGate({ ...input(), admission })
 
-  assert.equal(result.headSha, finalHead, 'A failed Git status must not discard the final HEAD')
+  assert.equal(result.headSha, finalHead, 'Omitting Git status must not discard the final HEAD')
   assert.equal(result.headMoved, true)
   assert.equal(result.reason, 'shell-cleanup-unconfirmed')
   assert.equal(result.passed, false)
   assert.equal(result.changedPaths, null)
   assert.equal(result.unattributed, null)
   assert.deepEqual(Object.keys(result.gitErrors ?? {}), ['status'])
-  assert.match(result.gitErrors?.status ?? '', /git status --porcelain -uall failed[\s\S]*index/)
+  assert.match(result.gitErrors?.status ?? '', /status was omitted because shell cleanup was not confirmed/)
 })
 
-test('does not refresh the Git index during unsafe Gate diagnostics', async () => {
+test('does not refresh the Git index during unsafe Gate diagnostics', async (t): Promise<void> => {
   const index = join(directory, '.git', 'index')
   const originalIndex = readFileSync(index)
   utimesSync(join(directory, 'tracked.txt'), 1, 1)
   const admission = new AbortController()
   admission.abort()
+  const reads: { args: readonly string[]; optionalLocks: string | undefined; noLazyFetch: string | undefined }[] = []
+  const { execFile } = childProcess
+  mockGitExec(t, (args, options, callback): ChildProcess => {
+    reads.push({ args, optionalLocks: options.env?.GIT_OPTIONAL_LOCKS, noLazyFetch: options.env?.GIT_NO_LAZY_FETCH })
+    return execFile('git', args, options, callback)
+  })
 
   const result = await runGate({ ...input(), admission })
 
+  assert.deepEqual(reads, [{ args: ['--no-pager', 'rev-parse', 'HEAD'], optionalLocks: '0', noLazyFetch: '1' }],
+    'Unsafe diagnostics must run only local HEAD without a pager or optional locks')
   assert.equal(result.reason, 'shell-cleanup-unconfirmed')
-  assert.deepEqual(result.changedPaths, [])
+  assert.equal(result.changedPaths, null)
+  assert.equal(result.unattributed, null)
+  assert.match(result.gitErrors?.status ?? '', /status was omitted because shell cleanup was not confirmed/)
   assert.ok(readFileSync(index).equals(originalIndex), 'Unsafe Gate diagnostics refreshed the Git index')
 })
 

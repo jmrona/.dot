@@ -20,20 +20,29 @@ export type GateInput = GateSettings & (
 
 export interface GateCommandResult { readonly command: string; readonly exitCode: number | null; readonly outputTail: string; readonly reason?: ShellCommandResult['reason']; readonly waitedAfterExitMs?: number }
 interface OrdinaryGateResult { readonly reason?: never; readonly passed: boolean; readonly headMoved: boolean; readonly headSha: string; readonly commands: readonly GateCommandResult[]; readonly changedPaths: readonly string[]; readonly unattributed: readonly string[] }
-interface UnconfirmedGateResult {
+type GateHead =
+  | { readonly headSha: string; readonly headMoved: boolean }
+  | { readonly headSha: null; readonly headMoved: null }
+type CancelledGateResult = GateHead & {
+  readonly reason: 'cancelled'
+  readonly passed: false
+  readonly commands: readonly GateCommandResult[]
+  readonly changedPaths: readonly string[] | null
+  readonly unattributed: readonly string[] | null
+}
+type UnconfirmedGateResult = GateHead & {
   readonly reason: 'shell-cleanup-unconfirmed'
   readonly passed: false
   readonly commands: readonly GateCommandResult[]
-  readonly headMoved: boolean | null
-  readonly headSha: string | null
-  readonly changedPaths: readonly string[] | null
-  readonly unattributed: readonly string[] | null
-  readonly gitErrors: { readonly head?: string; readonly status?: string }
+  readonly changedPaths: null
+  readonly unattributed: null
+  readonly gitErrors: { readonly head?: string; readonly status: string }
 }
-export type GateResult = OrdinaryGateResult | UnconfirmedGateResult
+export type GateResult = OrdinaryGateResult | CancelledGateResult | UnconfirmedGateResult
 
 const DIAGNOSTIC_TIMEOUT_MS = 1000
 const HEAD_ARGS = ['rev-parse', 'HEAD']
+const DIAGNOSTIC_HEAD_ARGS = ['--no-pager', ...HEAD_ARGS]
 const STATUS_ARGS = ['status', '--porcelain', '-uall']
 
 async function runProofCommand(command: string, directory: string, timeoutSeconds: number, lifecycle: ShellLifecycle, startAttempt?: StartTiming<number>): Promise<GateCommandResult | undefined> {
@@ -56,20 +65,24 @@ async function runCommandRecordingLaunchFailure(command: string, directory: stri
   }
 }
 
-function git(directory: string, args: readonly string[], diagnosticBudget?: AbortSignal): Promise<string> {
-  const env = diagnosticBudget ? { ...process.env, GIT_OPTIONAL_LOCKS: '0' } : undefined
+function git(directory: string, args: readonly string[], signal?: AbortSignal, mode: 'ordinary' | 'diagnostic' = 'ordinary'): Promise<string> {
+  const env = mode === 'diagnostic' ? { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' } : undefined
   return new Promise((resolve, reject) => {
     const child = execFile('git', args, { cwd: directory, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env }, (error, stdout) => {
       subscription?.[Symbol.dispose]()
       if (error) reject(new Error(`git ${args.join(' ')} failed in ${directory}: ${error.message}. Check that the directory is a git repository.`))
       else resolve(stdout)
     })
-    const subscription = diagnosticBudget && addAbortListener(diagnosticBudget, (): void => {
-      reject(new Error(`git ${args.join(' ')} timed out during unsafe Gate diagnostics in ${directory}.`))
+    const subscription = signal && addAbortListener(signal, (): void => {
+      reject(new Error(mode === 'diagnostic'
+        ? `git ${args.join(' ')} timed out during unsafe Gate diagnostics in ${directory}.`
+        : `git ${args.join(' ')} was cancelled in ${directory}.`))
       child.stdin?.destroy()
       child.stdout?.destroy()
       child.stderr?.destroy()
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        child.kill(mode === 'diagnostic' ? 'SIGKILL' : 'SIGTERM')
+      }
       child.unref()
     })
   })
@@ -155,17 +168,20 @@ function ordinaryGateResult(input: GateInput, commands: readonly GateCommandResu
   return { passed, headMoved, headSha, commands, changedPaths, unattributed }
 }
 
-async function diagnoseGit({ directory, startTiming }: GateInput): Promise<readonly [PromiseSettledResult<string>, PromiseSettledResult<string>]> {
+async function diagnoseHead({ directory, startTiming }: GateInput): Promise<PromiseSettledResult<string>> {
   const budget = new AbortController()
   const finish = startTiming?.({ phase: 'gate-git', mode: 'diagnostic' })
   const deadline = setTimeout((): void => budget.abort(), DIAGNOSTIC_TIMEOUT_MS)
+  let result: PromiseSettledResult<string>
   try {
-    const results = await Promise.allSettled([git(directory, HEAD_ARGS, budget.signal), git(directory, STATUS_ARGS, budget.signal)])
-    finish?.(budget.signal.aborted ? 'timeout' : results.some((result) => result.status === 'rejected') ? 'failure' : 'success')
-    return results
+    result = { status: 'fulfilled', value: await git(directory, DIAGNOSTIC_HEAD_ARGS, budget.signal, 'diagnostic') }
+  } catch (reason) {
+    result = { status: 'rejected', reason }
   } finally {
     clearTimeout(deadline)
   }
+  finish?.(budget.signal.aborted ? 'timeout' : result.status === 'rejected' ? 'failure' : 'success')
+  return result
 }
 
 function gitFailure(result: PromiseRejectedResult): string {
@@ -173,18 +189,57 @@ function gitFailure(result: PromiseRejectedResult): string {
 }
 
 async function unconfirmedGate(input: GateInput, commands: readonly GateCommandResult[]): Promise<UnconfirmedGateResult> {
-  const [head, status] = await diagnoseGit(input)
+  const head = await diagnoseHead(input)
   const headSha = head.status === 'fulfilled' ? head.value.trim() : null
-  const changedPaths = status.status === 'fulfilled' ? changedPathsFrom(status.value) : null
   return {
-    reason: 'shell-cleanup-unconfirmed', passed: false, commands, headSha, changedPaths,
-    headMoved: headSha === null ? null : headSha !== input.baseSha,
-    unattributed: changedPaths === null ? null : unattributedPaths(input, changedPaths),
+    reason: 'shell-cleanup-unconfirmed', passed: false, commands, ...gateHead(input.baseSha, headSha),
+    changedPaths: null, unattributed: null,
     gitErrors: {
       ...(head.status === 'rejected' ? { head: gitFailure(head) } : {}),
-      ...(status.status === 'rejected' ? { status: gitFailure(status) } : {}),
+      status: 'Git status was omitted because shell cleanup was not confirmed.',
     },
   }
+}
+
+function gateHead(baseSha: string, headSha: string | null): GateHead {
+  return headSha === null ? { headSha: null, headMoved: null } : { headSha, headMoved: headSha !== baseSha }
+}
+
+function cancelledGate(input: GateInput, commands: readonly GateCommandResult[], headSha: string | null = null, status: string | null = null): CancelledGateResult {
+  const changedPaths = status === null ? null : changedPathsFrom(status)
+  return {
+    reason: 'cancelled', passed: false, commands, ...gateHead(input.baseSha, headSha), changedPaths,
+    unattributed: changedPaths === null ? null : unattributedPaths(input, changedPaths),
+  }
+}
+
+async function ordinaryGit(input: GateInput, commands: readonly GateCommandResult[]): Promise<OrdinaryGateResult | CancelledGateResult> {
+  if (input.signal?.aborted) return cancelledGate(input, commands)
+  const finishGit = input.startTiming?.({ phase: 'gate-git', mode: 'ordinary' })
+  if (input.signal?.aborted) {
+    finishGit?.('cancelled')
+    return cancelledGate(input, commands)
+  }
+  const head = git(input.directory, HEAD_ARGS, input.signal)
+  let headSha: string | null = null
+  let status: string | null = null
+  try {
+    headSha = (await head).trim()
+    if (!input.signal?.aborted) status = await git(input.directory, STATUS_ARGS, input.signal)
+  } catch (error) {
+    if (!input.signal?.aborted) {
+      finishGit?.('failure')
+      if (input.signal?.aborted) return cancelledGate(input, commands, headSha, status)
+      throw error
+    }
+  }
+  if (input.signal?.aborted || headSha === null || status === null) {
+    finishGit?.('cancelled')
+    return cancelledGate(input, commands, headSha, status)
+  }
+  finishGit?.('success')
+  if (input.signal?.aborted) return cancelledGate(input, commands, headSha, status)
+  return ordinaryGateResult(input, commands, headSha, status)
 }
 
 export async function runGate(input: GateInput): Promise<GateResult> {
@@ -200,16 +255,5 @@ export async function runGate(input: GateInput): Promise<GateResult> {
     throw error
   }
   if (lifecycle.admission.signal.aborted) return unconfirmedGate(input, commands)
-  const finishGit = input.startTiming?.({ phase: 'gate-git', mode: 'ordinary' })
-  let headSha: string
-  let status: string
-  try {
-    headSha = (await git(input.directory, HEAD_ARGS)).trim()
-    status = await git(input.directory, STATUS_ARGS)
-  } catch (error) {
-    finishGit?.('failure')
-    throw error
-  }
-  finishGit?.('success')
-  return ordinaryGateResult(lifecycle, commands, headSha, status)
+  return ordinaryGit(lifecycle, commands)
 }
