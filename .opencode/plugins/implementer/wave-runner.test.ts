@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it, type TestContext } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { createSlotSemaphore } from '../rate-guard/semaphore.ts'
+import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
 import type { ChildRunResult, ChildRunSpec } from './child-session.ts'
 import type { ChecksInput, GateCommandResult, GateInput, GateResult } from './gate.ts'
+import { runGate as runGateInShell } from './gate.ts'
 import { startWave } from './progress.ts'
 import type { ProgressRecorder, WaveProgress } from './progress.ts'
 import type { WavePlan } from './wave-plan.ts'
@@ -13,15 +17,55 @@ import { runWave, SUBAGENT_PREAMBLE } from './wave-runner.ts'
 
 type WaveKind = Extract<WavePlan, { kind: 'wave' }>
 
+const FIXTURE_GIT_CONFIG: Readonly<NodeJS.ProcessEnv> = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+
+function fixtureGit(directory: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd: directory, encoding: 'utf8',
+    env: { PATH: process.env.PATH, ...FIXTURE_GIT_CONFIG },
+  }).trim()
+}
+
+function commitFixture(directory: string, message: string): void {
+  fixtureGit(directory, '-c', 'user.name=Wave Test', '-c', 'user.email=wave@example.test', 'commit', '-qm', message, '--allow-empty')
+}
+
+async function withFixtureGitEnvironment<Result>(run: () => Promise<Result>): Promise<Result> {
+  const inherited = Object.entries(process.env).filter(([name]) => name.startsWith('GIT_'))
+  for (const [name] of inherited) delete process.env[name]
+  Object.assign(process.env, FIXTURE_GIT_CONFIG)
+  try {
+    return await run()
+  } finally {
+    for (const name of Object.keys(FIXTURE_GIT_CONFIG)) delete process.env[name]
+    Object.assign(process.env, Object.fromEntries(inherited))
+  }
+}
+
 function repository(onCleanup: TestContext['after']): { directory: string; baseSha: string } {
   const directory = mkdtempSync(join(tmpdir(), 'wave-runner-'))
   onCleanup(() => rmSync(directory, { recursive: true, force: true }))
-  const git = (...args: string[]): string => execFileSync('git', args, {
-    cwd: directory, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
-  }).trim()
-  git('init', '-q', '--template=')
-  git('-c', 'user.name=Wave Test', '-c', 'user.email=wave@example.test', 'commit', '-qm', 'Base', '--allow-empty')
-  return { directory, baseSha: git('rev-parse', 'HEAD') }
+  fixtureGit(directory, 'init', '-q', '--template=')
+  commitFixture(directory, 'Base')
+  return { directory, baseSha: fixtureGit(directory, 'rev-parse', 'HEAD') }
+}
+
+function overrideGitWithExternalRepository(t: TestContext): {
+  external: ReturnType<typeof repository>; externalIndex: string; directives: NodeJS.ProcessEnv
+} {
+  const external = repository((cleanup) => t.after(cleanup))
+  const externalGitDirectory = join(external.directory, '.git')
+  const externalIndex = join(externalGitDirectory, 'external-index')
+  const directives = { GIT_DIR: externalGitDirectory, GIT_WORK_TREE: external.directory, GIT_INDEX_FILE: externalIndex }
+  for (const [name, value] of Object.entries(directives)) {
+    const inherited = process.env[name]
+    t.after(() => {
+      if (inherited === undefined) delete process.env[name]
+      else process.env[name] = inherited
+    })
+    process.env[name] = value
+  }
+  return { external, externalIndex, directives }
 }
 
 const defaultRepository = repository(after)
@@ -86,6 +130,33 @@ function dependenciesFor(script: readonly ChildRunResult[], gateResult?: GateRes
 }
 
 describe('runWave', () => {
+  it('keeps fixture writes inside the temporary repository despite inherited Git directives', async (t) => {
+    const { external, externalIndex, directives } = overrideGitWithExternalRepository(t)
+    await withFixtureGitEnvironment(async () => {
+      const fixture = repository((cleanup) => t.after(cleanup))
+      commitFixture(fixture.directory, 'Move HEAD')
+      const fixtureHead = fixtureGit(fixture.directory, 'rev-parse', 'HEAD')
+      assert.notEqual(fixtureHead, fixture.baseSha, 'The simulated HEAD movement must affect only its fixture')
+
+      const controller = new AbortController()
+      const running = runGateInShell({
+        directory: fixture.directory, baseSha: fixture.baseSha, attributablePaths: [], proofTimeoutSeconds: 5,
+        proofCommands: ['sleep 3 & echo "$$" > gate-leader'], signal: controller.signal,
+      })
+      const leaderExited = await waitForLeaderExit(join(fixture.directory, 'gate-leader'))
+      controller.abort()
+      const result = await running
+
+      assert.ok(leaderExited, 'The proof leader must exit before cancellation triggers unsafe diagnostics')
+      assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+      assert.deepEqual(result.changedPaths, ['gate-leader'], 'Unsafe Gate diagnostics used the inherited Git index or worktree')
+      assert.equal(result.headSha, fixtureHead, 'Unsafe Gate diagnostics used the inherited Git directory')
+    })
+    for (const [name, value] of Object.entries(directives)) assert.equal(process.env[name], value)
+    assert.equal(fixtureGit(external.directory, 'rev-parse', 'HEAD'), external.baseSha, 'The fixture moved HEAD in the external test repository')
+    assert.equal(existsSync(externalIndex), false, 'The fixture wrote the external index')
+  })
+
   it('routes easy implementations and corrections separately from both reviews', async () => {
     const plan = buildPlan()
     const task = { ...plan.wave[0], tier: 'easy', agentType: 'stack-specialist' }
@@ -222,7 +293,9 @@ describe('runWave', () => {
   it('passes the base SHA, proof commands and attributable paths to the gate', async () => {
     const { dependencies, gate } = dependenciesFor([DONE, PASS])
     await runWave(buildPlan(), dependencies)
-    assert.deepEqual(gate.inputs[0], {
+    const { admission, ...input } = gate.inputs[0]
+    assert.equal(admission?.signal.aborted, false)
+    assert.deepEqual(input, {
       directory: defaultRepository.directory, baseSha: BASE_SHA, proofCommands: ['npm test'], proofTimeoutSeconds: 1200,
       attributablePaths: ['notes.md', 'src/T1.ts'],
     })
@@ -261,7 +334,58 @@ describe('runWave', () => {
     assert.equal(progress.state().gate.state, 'skipped')
     assert.equal(progress.removals(), 1)
   })
+
+  it('retains simultaneous cancellation and HEAD movement on an unsafe Gate abort', async (t) => {
+    const { external, externalIndex } = overrideGitWithExternalRepository(t)
+    const { baseSha, result, leaderExited, review } = await withFixtureGitEnvironment(async () => {
+      const repo = repository((cleanup) => t.after(cleanup))
+      const controller = new AbortController()
+      const { dependencies, runner } = dependenciesFor([DONE, PASS], undefined, controller.signal)
+      const plan = buildPlan()
+      mkdirSync(join(repo.directory, 'src'))
+      writeFileSync(join(repo.directory, plan.wave[0].writes[0]), 'Disposable wave review contents\n')
+      const proofCommands = ['sleep 3 & echo "$$" > gate-leader; echo inherited']
+      const args = { ...plan.args, baseSha: repo.baseSha, proofCommands, proofTimeoutSeconds: 2 }
+      const runGate = async (input: GateInput): Promise<GateResult> => {
+        commitFixture(repo.directory, 'Move HEAD')
+        return runGateInShell(input)
+      }
+      const running = runWave({ ...plan, args }, { ...dependencies, directory: repo.directory, runGate })
+      const leaderExited = await waitForLeaderExit(join(repo.directory, 'gate-leader'))
+      if (leaderExited) controller.abort()
+      const result = await running
+      const review = runner.specs.find((spec) => spec.agent === 'code-reviewer')
+      return { baseSha: repo.baseSha, result, leaderExited, review }
+    })
+
+    assert.match(review?.text ?? '', /^\+Disposable wave review contents$/m, 'The review did not collect evidence from the disposable wave worktree')
+    assert.ok(leaderExited, 'The proof leader must exit before the user cancels')
+    assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+    assert.equal(result.cancelled, true, 'Concurrent user cancellation was not reported separately')
+    assert.equal(result.gate?.headMoved, true)
+    assert.notEqual(result.gate?.headSha, baseSha)
+    assert.deepEqual(result.gate?.changedPaths, ['gate-leader', 'src/T1.ts'])
+    assert.equal(result.gate?.commands[0]?.reason, 'shell-cleanup-unconfirmed')
+    assert.notEqual(result.tasks.T1.state, 'verified')
+    assert.equal(fixtureGit(external.directory, 'rev-parse', 'HEAD'), external.baseSha)
+    assert.equal(existsSync(externalIndex), false)
+  })
 })
+
+async function waitForLeaderExit(marker: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    if (existsSync(marker)) {
+      const pid = Number.parseInt(readFileSync(marker, 'utf8'), 10)
+      try {
+        if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, 0)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true
+      }
+    }
+    await sleep(10)
+  }
+  return false
+}
 
 describe('child prompts', () => {
   it('collects fresh evidence for each correction review', async (t) => {
@@ -421,12 +545,135 @@ function planWithChecks(checks: readonly string[] = ['node --test tests/T1.test.
 }
 
 describe('runWave task checks', () => {
+  it('returns an unsafe peer abort after a task check fails to launch', async (t) => {
+    const repo = repository((cleanup) => t.after(cleanup))
+    const plan = buildPlan(['invalid', 'unsafe'])
+    const invalid = 'echo \0'
+    const unsafe = 'sleep 2 & echo "$$" > unsafe-leader; echo inherited'
+    const wave = [
+      { ...plan.wave[0], checks: [invalid, 'touch skipped-check'] },
+      { ...plan.wave[1], checks: [unsafe, 'touch skipped-check'] },
+    ]
+    const args = { ...plan.args, tasks: wave, baseSha: repo.baseSha, checkTimeoutSeconds: 0.25 }
+    const { dependencies, gate } = dependenciesFor([])
+    const startedAfterLatch: string[] = []
+    let admission: AbortSignal | undefined
+    let correctionDrained = false
+    const waitForLatch = (signal: AbortSignal | undefined): Promise<boolean> =>
+      sleep(1500, false, { signal }).catch((error: unknown): true => {
+        if (!(error instanceof Error) || error.name !== 'AbortError') throw error
+        return true
+      })
+    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
+      if (spec.admissionSignal?.aborted) startedAfterLatch.push(spec.slotKey)
+      if (spec.slotKey === 'unsafe:implement:0') admission = spec.admissionSignal
+      if (spec.slotKey === 'invalid:implement:0') {
+        assert.ok(await waitForLeaderExit(join(repo.directory, 'unsafe-leader')), 'The unsafe check must be active before the launch fails')
+      }
+      if (spec.slotKey === 'invalid:implement:1') {
+        assert.ok(await waitForLatch(spec.admissionSignal), 'The unsafe check must close admission during the correction')
+        correctionDrained = true
+      }
+      return DONE
+    }
+
+    const [outcome] = await Promise.allSettled([
+      runWave({ ...plan, args, wave }, { ...dependencies, directory: repo.directory, runChild }),
+    ])
+    if (outcome.status === 'rejected') {
+      await waitForLatch(admission)
+      assert.fail(`A check launch error escaped the wave: ${String(outcome.reason)}`)
+    }
+    const result = outcome.value
+
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+    const [invalidCheck] = result.tasks.invalid.checks?.[0]?.commands ?? []
+    assert.equal(invalidCheck?.exitCode, null)
+    assert.match(invalidCheck?.outputTail ?? '', /null bytes/)
+    assert.equal(correctionDrained, true)
+    assert.equal(result.tasks.invalid.reason, 'shell-cleanup-unconfirmed')
+    assert.equal(result.tasks.invalid.checks?.[1], undefined)
+    assert.equal(result.tasks.unsafe.checks?.[0]?.commands[0]?.reason, 'shell-cleanup-unconfirmed')
+    assert.equal(existsSync(join(repo.directory, 'skipped-check')), false)
+    assert.deepEqual(startedAfterLatch, [])
+    assert.equal(result.gate, null)
+    assert.equal(gate.inputs.length, 0)
+  })
+
+  it('drops queued hard work when an unsafe task check closes wave admission', async (t) => {
+    const plan = buildPlan(['unsafe', 'queued'])
+    const task = { ...plan.wave[0], checks: ['sleep 2 & echo inherited'] }
+    const queued = { ...plan.wave[1], tier: 'hard' }
+    const wave = [task, queued]
+    const args = { ...plan.args, tasks: wave, models: { standard: 'model-a', hard: 'openai/hard' }, checkTimeoutSeconds: 0.1 }
+    const { dependencies, gate } = dependenciesFor([])
+    const semaphore = createSlotSemaphore(0, async () => true)
+    const fallback = setTimeout(() => semaphore.setLimit(1), 1400)
+    t.after(() => clearTimeout(fallback))
+    let created = false
+    const api: ChildSessionApi = { session: {
+      create: async () => { created = true; throw new Error('Queued child unexpectedly admitted') },
+      prompt: async () => undefined, wait: async () => undefined, context: async () => [], interrupt: async () => undefined,
+    } }
+    const hard = createChildSessionRunner({ semaphore, api, hardModel: 'openai/hard', timeoutSeconds: 5 })
+    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
+      if (spec.slotKey === 'unsafe:implement:0') return DONE
+      return spec.model === 'openai/hard' && spec.slotKey.startsWith('queued:') ? hard.run(spec) : childFailure('unexpected phase')
+    }
+    const result = await runWave({ ...plan, args, wave }, { ...dependencies, runChild })
+
+    assert.equal(created, false, 'The pending hard child started after unconfirmed cleanup')
+    assert.equal(result.tasks.queued.reason, 'admission-closed')
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+    assert.equal(result.tasks.unsafe.checks?.[0].commands[0].reason, 'shell-cleanup-unconfirmed')
+    assert.equal(result.gate, null)
+    assert.equal(gate.inputs.length, 0)
+  })
+
+  it('rechecks admission after recording a pending reviewer start', async () => {
+    const plan = buildPlan(['unsafe', 'pending'])
+    const wave = [{ ...plan.wave[0], checks: ['sleep 2 & echo inherited'] }, plan.wave[1]]
+    const args = { ...plan.args, tasks: wave, checkTimeoutSeconds: 0.1 }
+    const { dependencies } = dependenciesFor([])
+    const progress = progressRecorder()
+    let admission: AbortSignal | undefined
+    let heldReview = false
+    let startedReview = false
+    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
+      admission = spec.admissionSignal
+      if (spec.agent !== 'code-reviewer') return DONE
+      startedReview = true
+      return PASS
+    }
+    const update: ProgressRecorder['update'] = async (change) => {
+      await progress.recorder.update(change)
+      if (heldReview || !progress.state().steps.some((step) => step.taskID === 'pending' && step.phase === 'review')) return
+      heldReview = true
+      const signal = admission
+      if (!signal?.aborted) {
+        await sleep(1200, undefined, { signal }).catch((error: unknown): void => {
+          if (!(error instanceof Error) || error.name !== 'AbortError') throw error
+        })
+      }
+    }
+    const recorder = { ...progress.recorder, update }
+    const result = await runWave({ ...plan, args, wave }, { ...dependencies, progress: recorder, runChild })
+
+    assert.equal(heldReview, true)
+    assert.equal(startedReview, false)
+    assert.equal(result.tasks.pending.reason, 'shell-cleanup-unconfirmed')
+  })
+
   it('runs the checks after the implementer and before the reviewer', async () => {
     const checks = scriptedChecks([checkResults(0)])
     const { dependencies, runner } = dependenciesFor([DONE, PASS])
     const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
     assert.equal(result.tasks.T1.state, 'verified')
-    assert.deepEqual(checks.inputs, [{ directory: dependencies.directory, commands: ['node --test tests/T1.test.mjs'], timeoutSeconds: 600 }])
+    const { admission, ...input } = checks.inputs[0]
+    assert.equal(admission?.signal.aborted, false)
+    assert.deepEqual(input, { directory: dependencies.directory, commands: ['node --test tests/T1.test.mjs'], timeoutSeconds: 600 })
     assert.deepEqual(runner.specs.map(({ agent }) => agent), ['implementer', 'code-reviewer'])
     assert.deepEqual(result.tasks.T1.checks, [{ passed: true, commands: checkResults(0) }])
   })
@@ -445,6 +692,14 @@ describe('runWave task checks', () => {
     assert.doesNotMatch(correction, /A reviewer rejected/)
   })
 
+  it('describes a check launch failure without labelling it a timeout', async () => {
+    const { dependencies, runner } = dependenciesFor([DONE, implementerStatus('BLOCKED')])
+
+    await runWave(planWithChecks(['echo \0']), dependencies)
+
+    assert.match(runner.specs[1]?.text ?? '', /failed without an exit code\. Last lines of output:\n[^\n]*null bytes/)
+  })
+
   it('stops a task whose checks still fail after the last correction round', async () => {
     const checks = scriptedChecks([checkResults(1), checkResults(1), checkResults(null)])
     const { dependencies, runner, gate } = dependenciesFor([DONE, DONE, DONE])
@@ -458,7 +713,7 @@ describe('runWave task checks', () => {
   })
 
   it('tells the implementer which checks will run', async () => {
-    const checks = scriptedChecks([checkResults(0)])
+    const checks = scriptedChecks([checkResults(0, 0)])
     const { dependencies, runner } = dependenciesFor([DONE, PASS])
     await runWave(planWithChecks(['npm run lint', 'npm test']), { ...dependencies, runChecks: checks.runChecks })
     assert.match(runner.specs[0].text, /Checks: after you report, the tool runs these commands in order[^\n]*\n- npm run lint\n- npm test/)

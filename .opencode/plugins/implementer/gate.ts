@@ -1,7 +1,10 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { addAbortListener } from 'node:events'
 
-export const OUTPUT_TAIL_LINES = 40
-interface GateSettings {
+import { isShellAdmissionOpen, lastLines, runShellCommand, type ShellCommandResult, type ShellLifecycle } from './shell-command.ts'
+
+export { OUTPUT_TAIL_LINES } from './shell-command.ts'
+interface GateSettings extends ShellLifecycle {
   readonly directory: string
   readonly baseSha: string
   readonly proofTimeoutSeconds: number
@@ -13,69 +16,58 @@ export type GateInput = GateSettings & (
   | { readonly proofStages: readonly (readonly string[])[]; readonly proofCommands?: never }
 )
 
-export interface GateCommandResult { readonly command: string; readonly exitCode: number | null; readonly outputTail: string; readonly reason?: 'environment-timeout' }
-export interface GateResult { readonly passed: boolean; readonly headMoved: boolean; readonly headSha: string; readonly commands: readonly GateCommandResult[]; readonly changedPaths: readonly string[]; readonly unattributed: readonly string[] }
-
-interface CommandRun {
-  readonly exitCode: number | null
-  readonly output: string
-  readonly timedOut: boolean
+export interface GateCommandResult { readonly command: string; readonly exitCode: number | null; readonly outputTail: string; readonly reason?: ShellCommandResult['reason'] }
+interface OrdinaryGateResult { readonly reason?: never; readonly passed: boolean; readonly headMoved: boolean; readonly headSha: string; readonly commands: readonly GateCommandResult[]; readonly changedPaths: readonly string[]; readonly unattributed: readonly string[] }
+interface UnconfirmedGateResult {
+  readonly reason: 'shell-cleanup-unconfirmed'
+  readonly passed: false
+  readonly commands: readonly GateCommandResult[]
+  readonly headMoved: boolean | null
+  readonly headSha: string | null
+  readonly changedPaths: readonly string[] | null
+  readonly unattributed: readonly string[] | null
+  readonly gitErrors: { readonly head?: string; readonly status?: string }
 }
+export type GateResult = OrdinaryGateResult | UnconfirmedGateResult
 
-function lastLines(output: string): string {
-  return output.split('\n').slice(-OUTPUT_TAIL_LINES - 1).join('\n').trimEnd()
-}
+const DIAGNOSTIC_TIMEOUT_MS = 1000
+const HEAD_ARGS = ['rev-parse', 'HEAD']
+const STATUS_ARGS = ['status', '--porcelain', '-uall']
 
-function terminateProcessGroup(pid: number | undefined, chunks: Buffer[]): void {
-  if (pid === undefined) return
-  try {
-    process.kill(-pid, 'SIGTERM')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') chunks.push(Buffer.from(`${(error as Error).message}\n`))
+async function runProofCommand(command: string, directory: string, timeoutSeconds: number, lifecycle: ShellLifecycle): Promise<GateCommandResult | undefined> {
+  if (!isShellAdmissionOpen(lifecycle)) return undefined
+  let run = await runShellCommand(command, directory, timeoutSeconds, lifecycle)
+  if (run.reason === 'environment-timeout' && isShellAdmissionOpen(lifecycle)) {
+    run = await runShellCommand(command, directory, timeoutSeconds, lifecycle)
   }
+  const result = { command, exitCode: run.exitCode, outputTail: run.output }
+  return run.reason === undefined ? result : { ...result, reason: run.reason }
 }
 
-function runOnce(command: string, directory: string, timeoutSeconds: number): Promise<CommandRun> {
-  return new Promise((resolve) => {
-    const child = spawn('sh', ['-c', command], { cwd: directory, detached: true })
-    const chunks: Buffer[] = []
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      terminateProcessGroup(child.pid, chunks)
-    }, timeoutSeconds * 1000)
-    child.on('error', (error) => chunks.push(Buffer.from(`${error.message}\n`)))
-    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
-    child.stderr.on('data', (chunk: Buffer) => chunks.push(chunk))
-    child.on('close', (exitCode) => {
-      clearTimeout(timer)
-      resolve({ exitCode, output: Buffer.concat(chunks).toString('utf8'), timedOut })
-    })
-  })
-}
-
-async function runProofCommand(command: string, directory: string, timeoutSeconds: number): Promise<GateCommandResult> {
-  let run = await runOnce(command, directory, timeoutSeconds)
-  if (run.timedOut) run = await runOnce(command, directory, timeoutSeconds)
-  const outputTail = lastLines(run.output)
-  if (run.timedOut) return { command, exitCode: null, outputTail, reason: 'environment-timeout' }
-  return { command, exitCode: run.exitCode, outputTail }
-}
-
-async function runStageCommand(command: string, directory: string, timeoutSeconds: number): Promise<GateCommandResult> {
+async function runCommandRecordingLaunchFailure(command: string, directory: string, timeoutSeconds: number, lifecycle: ShellLifecycle): Promise<GateCommandResult | undefined> {
   try {
-    return await runProofCommand(command, directory, timeoutSeconds)
+    return await runProofCommand(command, directory, timeoutSeconds, lifecycle)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { command, exitCode: null, outputTail: lastLines(message) }
   }
 }
 
-function git(directory: string, args: string[]): Promise<string> {
+function git(directory: string, args: readonly string[], diagnosticBudget?: AbortSignal): Promise<string> {
+  const env = diagnosticBudget ? { ...process.env, GIT_OPTIONAL_LOCKS: '0' } : undefined
   return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd: directory, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
+    const child = execFile('git', args, { cwd: directory, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env }, (error, stdout) => {
+      subscription?.[Symbol.dispose]()
       if (error) reject(new Error(`git ${args.join(' ')} failed in ${directory}: ${error.message}. Check that the directory is a git repository.`))
       else resolve(stdout)
+    })
+    const subscription = diagnosticBudget && addAbortListener(diagnosticBudget, (): void => {
+      reject(new Error(`git ${args.join(' ')} timed out during unsafe Gate diagnostics in ${directory}.`))
+      child.stdin?.destroy()
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      child.unref()
     })
   })
 }
@@ -85,12 +77,13 @@ function bareChangedPath(statusLine: string): string {
   return withoutStatus.includes(' -> ') ? withoutStatus.split(' -> ').pop()! : withoutStatus
 }
 
-export interface ChecksInput { readonly directory: string; readonly commands: readonly string[]; readonly timeoutSeconds: number }
+export interface ChecksInput extends ShellLifecycle { readonly directory: string; readonly commands: readonly string[]; readonly timeoutSeconds: number }
 
 export async function runChecks(input: ChecksInput): Promise<readonly GateCommandResult[]> {
   const results: GateCommandResult[] = []
   for (const command of input.commands) {
-    const result = await runProofCommand(command, input.directory, input.timeoutSeconds)
+    const result = await runCommandRecordingLaunchFailure(command, input.directory, input.timeoutSeconds, input)
+    if (result === undefined) break
     results.push(result)
     if (result.exitCode !== 0) break
   }
@@ -101,25 +94,68 @@ async function runGateCommands(input: GateInput): Promise<readonly GateCommandRe
   const { directory, proofTimeoutSeconds } = input
   const commands: GateCommandResult[] = []
   if (input.proofStages === undefined) {
-    for (const command of input.proofCommands) commands.push(await runProofCommand(command, directory, proofTimeoutSeconds))
+    for (const command of input.proofCommands) {
+      const result = await runProofCommand(command, directory, proofTimeoutSeconds, input)
+      if (result === undefined) break
+      commands.push(result)
+    }
     return commands
   }
   for (const stage of input.proofStages) {
-    const results = await Promise.all(stage.map((command) => runStageCommand(command, directory, proofTimeoutSeconds)))
-    for (const result of results) commands.push(result)
-    if (results.some((result) => result.exitCode !== 0)) break
+    if (!isShellAdmissionOpen(input)) break
+    const results = await Promise.all(stage.map((command) => runCommandRecordingLaunchFailure(command, directory, proofTimeoutSeconds, input)))
+    for (const result of results) if (result !== undefined) commands.push(result)
+    if (results.some((result) => result?.exitCode !== 0)) break
   }
   return commands
 }
 
-export async function runGate(input: GateInput): Promise<GateResult> {
-  const commands = await runGateCommands(input)
-  const headSha = (await git(input.directory, ['rev-parse', 'HEAD'])).trim()
-  const status = await git(input.directory, ['status', '--porcelain', '-uall'])
-  const changedPaths = status.split('\n').filter((line) => line !== '').map(bareChangedPath)
+function changedPathsFrom(status: string): readonly string[] {
+  return status.split('\n').filter((line) => line !== '').map(bareChangedPath)
+}
+
+function unattributedPaths(input: GateInput, changedPaths: readonly string[]): readonly string[] {
   const attributable = new Set(input.attributablePaths)
-  const unattributed = changedPaths.filter((changedPath) => !attributable.has(changedPath))
+  return changedPaths.filter((changedPath) => !attributable.has(changedPath))
+}
+
+async function diagnoseGit(directory: string): Promise<readonly [PromiseSettledResult<string>, PromiseSettledResult<string>]> {
+  const budget = new AbortController()
+  const deadline = setTimeout((): void => budget.abort(), DIAGNOSTIC_TIMEOUT_MS)
+  try {
+    return await Promise.allSettled([git(directory, HEAD_ARGS, budget.signal), git(directory, STATUS_ARGS, budget.signal)])
+  } finally {
+    clearTimeout(deadline)
+  }
+}
+
+function gitFailure(result: PromiseRejectedResult): string {
+  return result.reason instanceof Error ? result.reason.message : String(result.reason)
+}
+
+async function unconfirmedGate(input: GateInput, commands: readonly GateCommandResult[]): Promise<UnconfirmedGateResult> {
+  const [head, status] = await diagnoseGit(input.directory)
+  const headSha = head.status === 'fulfilled' ? head.value.trim() : null
+  const changedPaths = status.status === 'fulfilled' ? changedPathsFrom(status.value) : null
+  return {
+    reason: 'shell-cleanup-unconfirmed', passed: false, commands, headSha, changedPaths,
+    headMoved: headSha === null ? null : headSha !== input.baseSha,
+    unattributed: changedPaths === null ? null : unattributedPaths(input, changedPaths),
+    gitErrors: {
+      ...(head.status === 'rejected' ? { head: gitFailure(head) } : {}),
+      ...(status.status === 'rejected' ? { status: gitFailure(status) } : {}),
+    },
+  }
+}
+
+export async function runGate(input: GateInput): Promise<GateResult> {
+  const lifecycle = { ...input, admission: input.admission ?? new AbortController() }
+  const commands = await runGateCommands(lifecycle)
+  if (lifecycle.admission.signal.aborted) return unconfirmedGate(input, commands)
+  const headSha = (await git(input.directory, HEAD_ARGS)).trim()
+  const changedPaths = changedPathsFrom(await git(input.directory, STATUS_ARGS))
+  const unattributed = unattributedPaths(input, changedPaths)
   const headMoved = headSha !== input.baseSha
-  const passed = !headMoved && commands.every((entry) => entry.exitCode === 0) && unattributed.length === 0
+  const passed = isShellAdmissionOpen(lifecycle) && !headMoved && commands.every((entry) => entry.exitCode === 0) && unattributed.length === 0
   return { passed, headMoved, headSha, commands, changedPaths, unattributed }
 }

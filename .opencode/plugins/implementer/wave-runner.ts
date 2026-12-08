@@ -18,7 +18,7 @@ export interface ReviewVerdict { readonly verdict: 'PASS' | 'FAIL'; readonly fin
 export interface CheckRun { readonly passed: boolean; readonly commands: readonly GateCommandResult[] }
 export interface PriorTddEvidence { readonly round: number; readonly sessionID: string; readonly evidence: string; readonly truncated: boolean }
 export interface TaskOutcome { readonly state: 'verified' | 'reviewed' | 'blocked' | 'stopped'; readonly rounds: number; readonly reviews: readonly ReviewVerdict[]; readonly report: Readonly<Record<string, unknown>> | null; readonly reason?: string; readonly checks?: readonly CheckRun[]; readonly priorTddEvidence?: readonly PriorTddEvidence[] }
-export interface WaveResult { readonly status: 'completed' | 'gate-failed' | 'aborted'; readonly wave: readonly string[]; readonly tasks: Readonly<Record<string, TaskOutcome>>; readonly gate: GateResult | null; readonly held: readonly string[]; readonly remaining: readonly string[]; readonly reason?: string }
+export interface WaveResult { readonly status: 'completed' | 'gate-failed' | 'aborted'; readonly wave: readonly string[]; readonly tasks: Readonly<Record<string, TaskOutcome>>; readonly gate: GateResult | null; readonly held: readonly string[]; readonly remaining: readonly string[]; readonly reason?: string; readonly cancelled?: boolean }
 export interface PromptTemplates { readonly implementer: string; readonly reviewer: string }
 export interface WaveRunnerDependencies { readonly prompts: PromptTemplates; readonly runChild: (spec: ChildRunSpec) => Promise<ChildRunResult>; readonly runGate: (input: GateInput) => Promise<GateResult>; readonly runChecks?: (input: ChecksInput) => Promise<readonly GateCommandResult[]>; readonly directory: string; readonly rootSessionID: string; readonly timeoutSeconds: number; readonly signal?: AbortSignal; readonly progress?: ProgressRecorder }
 
@@ -32,6 +32,7 @@ interface RunContext {
   readonly args: WaveArgs
   readonly wave: readonly WaveTask[]
   readonly dependencies: WaveRunnerDependencies
+  readonly admission: AbortController
 }
 
 const GIT_RULE =
@@ -175,19 +176,35 @@ function childSpec(context: RunContext, task: WaveTask, text: string, requiredFi
     requiredFields,
     slotKey,
     signal: context.dependencies.signal,
+    admissionSignal: context.admission.signal,
     onSessionCreated: (sessionID: string): void => {
       void progress?.update((current) => attachSession(current, key, sessionID))
     },
   }
 }
 
+function stoppedPhase(context: RunContext): 'shell-cleanup-unconfirmed' | 'cancelled' | undefined {
+  if (context.admission.signal.aborted) return 'shell-cleanup-unconfirmed'
+  if (context.dependencies.signal?.aborted) return 'cancelled'
+  return undefined
+}
+
+async function runChildStep(context: RunContext, task: WaveTask, spec: ChildRunSpec, key: StepKey): Promise<ChildRunResult> {
+  const beforeProgress = stoppedPhase(context)
+  if (beforeProgress) return { ok: false, reason: beforeProgress }
+  await recordStepStart(context, task, key, spec.model)
+  const afterProgress = stoppedPhase(context)
+  const result: ChildRunResult = afterProgress ? { ok: false, reason: afterProgress } : await context.dependencies.runChild(spec)
+  const isFailure = !result.ok || (key.phase !== 'review' && !IMPLEMENTATION_STATUSES.includes(result.value.status))
+  await recordStepEnd(context, key, isFailure)
+  return result
+}
+
 async function implement(context: RunContext, task: WaveTask, correction: Correction, attempt: number, history: readonly PriorTddEvidence[]): Promise<ImplementAttempt> {
   const text = buildImplementPrompt(context.args, context.dependencies.prompts, task, correction, history)
   const key = stepKeyFor(task, attempt === 0 ? 'implement' : 'correct', attempt)
   const spec = childSpec(context, task, text, IMPLEMENTER_FIELDS, `${task.id}:implement:${attempt}`, key)
-  await recordStepStart(context, task, key, spec.model)
-  const result = await context.dependencies.runChild(spec)
-  await recordStepEnd(context, key, !result.ok || !IMPLEMENTATION_STATUSES.includes(result.value.status))
+  const result = await runChildStep(context, task, spec, key)
   if (!result.ok) return { report: null, failure: result.reason }
   if (!IMPLEMENTATION_STATUSES.includes(result.value.status)) {
     return { report: result.value, failure: `implementer returned ${String(result.value.status)}` }
@@ -208,14 +225,14 @@ async function reviewEvidence(context: RunContext, task: WaveTask): Promise<Coll
 }
 
 async function review(context: RunContext, task: WaveTask, report: Report, round: number, history: readonly PriorTddEvidence[], sessionID: string): Promise<ReviewStep> {
+  const stopped = stoppedPhase(context)
+  if (stopped) return { failure: stopped }
   const collected = await reviewEvidence(context, task)
   if ('failure' in collected) return collected
   const text = buildReviewPrompt(context, task, report, collected.evidence, history, round, sessionID)
   const key = stepKeyFor(task, 'review', round)
   const spec = childSpec(context, task, text, REVIEWER_FIELDS, `${task.id}:review:${round}`, key)
-  await recordStepStart(context, task, key, spec.model)
-  const result = await context.dependencies.runChild(spec)
-  await recordStepEnd(context, key, !result.ok)
+  const result = await runChildStep(context, task, spec, key)
   if (result.ok) return { verdict: result.value as unknown as ReviewVerdict }
   if (result.reason === 'invalid-report') return { verdict: NO_VALID_VERDICT }
   return { failure: result.reason }
@@ -260,18 +277,28 @@ function blockedOutcome(report: Report | null, reason: string, rounds: number, r
 }
 
 function checkFinding(result: GateCommandResult): string {
-  const status = result.exitCode === null ? `timed out (${result.reason ?? 'no exit code'})` : `exited with ${result.exitCode}`
+  let status = `exited with ${result.exitCode}`
+  if (result.exitCode === null) {
+    status = result.reason === undefined ? 'failed without an exit code' : `timed out (${result.reason})`
+  }
   return `The check \`${result.command}\` ${status}. Last lines of output:\n${result.outputTail}`
+}
+
+function shellLifecycle(context: RunContext): { admission: AbortController; signal?: AbortSignal } {
+  const { signal } = context.dependencies
+  return { admission: context.admission, ...(signal === undefined ? {} : { signal }) }
 }
 
 async function runTaskChecks(context: RunContext, task: WaveTask): Promise<CheckRun> {
   const run = context.dependencies.runChecks ?? runChecksInShell
+  const expected = task.checks ?? []
   const commands = await run({
     directory: context.dependencies.directory,
-    commands: task.checks ?? [],
+    commands: expected,
     timeoutSeconds: context.args.checkTimeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS,
+    ...shellLifecycle(context),
   })
-  return { passed: commands.every((entry) => entry.exitCode === 0), commands }
+  return { passed: commands.length === expected.length && commands.every((entry) => entry.exitCode === 0), commands }
 }
 
 async function runTask(context: RunContext, task: WaveTask): Promise<TaskOutcome> {
@@ -285,9 +312,13 @@ async function runTask(context: RunContext, task: WaveTask): Promise<TaskOutcome
     if (implemented.failure !== null) return withTaskDetails(blockedOutcome(implemented.report ?? latestReport, implemented.failure, attempt, reviews), task, checks, history)
     const report = implemented.report
     latestReport = report
+    const beforeChecks = stoppedPhase(context)
+    if (beforeChecks) return withTaskDetails(blockedOutcome(report, beforeChecks, attempt, reviews), task, checks, history)
     if (task.checks?.length) {
       const checkRun = await runTaskChecks(context, task)
       checks.push(checkRun)
+      const afterChecks = stoppedPhase(context)
+      if (afterChecks) return withTaskDetails(blockedOutcome(report, afterChecks, attempt, reviews), task, checks, history)
       if (!checkRun.passed) {
         if (attempt === MAX_CORRECTION_ROUNDS) return withTaskDetails({ state: 'stopped', rounds: attempt, reviews, report, reason: 'checks-failed' }, task, checks, history)
         correction = { source: 'checks', findings: checkRun.commands.filter((entry) => entry.exitCode !== 0).map(checkFinding) }
@@ -334,12 +365,28 @@ function headMovedReason(baseSha: string, headSha: string): string {
   return `HEAD moved from ${baseSha} to ${headSha}, so a subagent committed. Only the orchestrator commits. Inspect the new commits before continuing.`
 }
 
-async function gateWave(plan: WaveKind, dependencies: WaveRunnerDependencies, tasks: WaveResult['tasks']): Promise<WaveResult> {
+function abortedWave(plan: WaveKind, context: RunContext, tasks: WaveResult['tasks'], gate: GateResult | null, reason: string): WaveResult {
+  const result = buildResult(plan, 'aborted', tasks, gate, reason)
+  if (reason !== 'shell-cleanup-unconfirmed') return result
+  return { ...result, cancelled: context.dependencies.signal?.aborted ?? false }
+}
+
+async function gateWave(plan: WaveKind, context: RunContext, tasks: WaveResult['tasks']): Promise<WaveResult> {
+  const { dependencies } = context
   await dependencies.progress?.update((current) => startGate(current, Date.now()))
-  const gate = await dependencies.runGate(gateInputFor(plan, dependencies.directory))
-  const state = gate.passed && !gate.headMoved ? 'passed' : 'failed'
+  const stopped = stoppedPhase(context)
+  if (stopped) {
+    await skipGate(dependencies)
+    return abortedWave(plan, context, tasks, null, stopped)
+  }
+  const gate = await dependencies.runGate({ ...gateInputFor(plan, dependencies.directory), ...shellLifecycle(context) })
+  const state = gate.passed && !gate.headMoved && !stoppedPhase(context) ? 'passed' : 'failed'
   await dependencies.progress?.update((current) => finishGate(current, state, Date.now()))
+  if (gate.reason === 'shell-cleanup-unconfirmed' || context.admission.signal.aborted) {
+    return abortedWave(plan, context, tasks, gate, 'shell-cleanup-unconfirmed')
+  }
   if (gate.headMoved) return buildResult(plan, 'aborted', tasks, gate, headMovedReason(plan.args.baseSha, gate.headSha))
+  if (dependencies.signal?.aborted) return buildResult(plan, 'aborted', tasks, gate, 'cancelled')
   if (!gate.passed) return buildResult(plan, 'gate-failed', tasks, gate)
   return buildResult(plan, 'completed', markVerified(tasks), gate)
 }
@@ -349,18 +396,19 @@ async function skipGate(dependencies: WaveRunnerDependencies): Promise<void> {
 }
 
 async function runWaveBody(plan: WaveKind, dependencies: WaveRunnerDependencies): Promise<WaveResult> {
-  const context: RunContext = { args: plan.args, wave: plan.wave, dependencies }
+  const context: RunContext = { args: plan.args, wave: plan.wave, dependencies, admission: new AbortController() }
   const outcomes = await Promise.all(plan.wave.map((task) => runTask(context, task)))
   const tasks = Object.fromEntries(plan.wave.map((task, index) => [task.id, outcomes[index]]))
-  if (dependencies.signal?.aborted) {
+  const stopped = stoppedPhase(context)
+  if (stopped) {
     await skipGate(dependencies)
-    return buildResult(plan, 'aborted', tasks, null, 'cancelled')
+    return abortedWave(plan, context, tasks, null, stopped)
   }
   if (!outcomes.some((outcome) => outcome.state === 'reviewed')) {
     await skipGate(dependencies)
     return buildResult(plan, 'completed', tasks, null)
   }
-  return gateWave(plan, dependencies, tasks)
+  return gateWave(plan, context, tasks)
 }
 
 export async function runWave(plan: WaveKind, dependencies: WaveRunnerDependencies): Promise<WaveResult> {
