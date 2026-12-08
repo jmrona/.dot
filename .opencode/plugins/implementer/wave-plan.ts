@@ -23,6 +23,7 @@ interface WaveSettings {
   readonly childTimeoutSeconds?: number
   readonly checkTimeoutSeconds?: number
   readonly reviewTier?: string
+  readonly maxWaveSize?: number
 }
 
 type ProofPlan =
@@ -146,6 +147,12 @@ function findTimeoutProblem(args: UnknownRecord): string | null {
   return `args.${field} must be a positive, finite number of seconds when present. Pass a number above zero, or omit the field to use the default.`
 }
 
+function findWaveSizeProblem(args: UnknownRecord): string | null {
+  const value = args.maxWaveSize
+  if (value === undefined || (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 10)) return null
+  return 'args.maxWaveSize must be an integer from 1 to 10 when present. Omit the field to use the configured default.'
+}
+
 function findArgsProblem(input: unknown): string | null {
   if (typeof input === 'string') {
     return 'args must be a JSON object, not a string. Pass the plan as an object, not as serialised JSON.'
@@ -156,7 +163,7 @@ function findArgsProblem(input: unknown): string | null {
   const args = input as UnknownRecord
   const topLevelViolation = findShapeViolation(args, TOP_LEVEL_SHAPE)
   if (topLevelViolation) return fieldMessage(`args.${topLevelViolation[0]}`, topLevelViolation[1])
-  return findTaskProblem(args.tasks as readonly unknown[]) ?? findTimeoutProblem(args) ?? findReviewTierProblem(args)
+  return findTaskProblem(args.tasks as readonly unknown[]) ?? findTimeoutProblem(args) ?? findReviewTierProblem(args) ?? findWaveSizeProblem(args)
 }
 
 function isStringArray(value: unknown): value is readonly string[] {
@@ -320,5 +327,5 @@ export function planWave(input: unknown, maxWaveSize: number = DEFAULT_MAX_WAVE_
   const args: WaveArgs = { ...settings, ...proof }
   const planProblem = findPlanProblem(args)
   if (planProblem) return { kind: 'invalid', problem: planProblem }
-  return selectWave(args, maxWaveSize)
+  return selectWave(args, args.maxWaveSize ?? maxWaveSize)
 }

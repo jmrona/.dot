@@ -40,9 +40,44 @@ test('development skill offers the commit all tasks option at the wave checkpoin
   assert.match(development(), /"Commit all tasks"/, 'one question per wave')
 })
 
-test('development skill caps a wave at the hard subagent limit', () => {
-  assert.match(development(), /at most as many implementers as the hard subagent limit/i, 'wave width is capped')
-  assert.match(development(), /at most 4 implementers/i, 'the default cap stays visible')
+test('development skill allows independent wave width without changing hard slots', () => {
+  const skill = development()
+  assert.match(skill, /`maxWaveSize`[^.\n]*1 to 10/i)
+  assert.match(skill, /omit[^.\n]*setup[^.\n]*hard limit/i)
+  assert.match(skill, /independent[^.\n]*checks[^.\n]*share/i)
+  assert.match(skill, /hard[^.\n]*slots[^.\n]*unchanged/i)
+  assert.doesNotMatch(skill, /at most as many (?:implementers|tasks) as the hard subagent limit/i)
+  assert.match(skill, /tool only supports `proofCommands`[^.\n]*serial/i)
+  assert.match(skill, /tool is not available[^.\n]*Per-Wave Pipeline/i)
+  assert.match(skill, /Run one task per wave, in plan order/i)
+})
+
+test('wave documentation describes history timings and unsafe cleanup', () => {
+  for (const path of ['plugins/implementer/README.md', 'skills/subagent-driven-development/SKILL.md']) {
+    const text = read(path)
+    assert.ok(text.includes('priorTddEvidence'), `${path} names prior TDD evidence`)
+    assert.ok(text.includes('timings'), `${path} names wave timings`)
+    assert.ok(text.includes('shell-cleanup-unconfirmed'), `${path} names unsafe cleanup`)
+    assert.ok(/serialisation limit/i.test(text), `${path} explains overly deep latest evidence`)
+    assert.ok(/confirmed cleanup/i.test(text), `${path} limits timeout retries`)
+  }
+  assert.ok(/`maxWaveSize`/.test(read('plugins/rate-guard/README.md')))
+})
+
+test('development skill handles unsafe cleanup before the ordinary HEAD check', () => {
+  const running = section(development(), '## Running a Wave with implement_wave')
+  const afterCall = running.slice(running.indexOf('Because the proof commands run'))
+  const unsafe = afterCall.indexOf("reason: 'shell-cleanup-unconfirmed'")
+  const headCheck = afterCall.indexOf('git rev-parse HEAD')
+
+  assert.ok(unsafe >= 0, 'the after-call procedure must handle unsafe cleanup')
+  assert.ok(headCheck > unsafe, 'unsafe cleanup must precede the ordinary HEAD check')
+  const unsafeProcedure = afterCall.slice(unsafe, headCheck)
+  assert.match(unsafeProcedure, /stop[^.]*report[^.]*shell-cleanup-unconfirmed/i)
+  assert.match(unsafeProcedure, /do not run[^.]*tools[^.]*commit/i)
+  assert.match(unsafeProcedure, /cancellation[^.]*HEAD movement[^.]*separately/i)
+  assert.match(unsafeProcedure, /if the result does not have reason[^.]*shell-cleanup-unconfirmed/i)
+  assert.match(afterCall.slice(headCheck), /if they differ[^.]*stop[^.]*tell the user/i)
 })
 
 test('development skill requires each task to declare writes', () => {

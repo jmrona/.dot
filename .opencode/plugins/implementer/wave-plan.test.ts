@@ -259,6 +259,39 @@ test('planWave caps the wave at the given maximum size', () => {
   assert.deepEqual((plan as WaveResult).remaining, ['D', 'E'])
 })
 
+test('planWave selects ready tasks using the explicit wave width', () => {
+  const tasks = ['A', 'B', 'C', 'D', 'E'].map((id) => task(id))
+  const plan = planWave(planInput({ tasks, maxWaveSize: 4 }), 2)
+
+  assert.equal(plan.kind, 'wave')
+  assert.deepEqual(idsOf((plan as WaveResult).wave), ['A', 'B', 'C', 'D'])
+  assert.deepEqual((plan as WaveResult).remaining, ['E'])
+})
+
+test('planWave rejects widths outside the integer range from one to ten', () => {
+  for (const maxWaveSize of [0, -1, 11, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null]) {
+    assert.match(problemOf(planInput({ maxWaveSize })), /^args\.maxWaveSize must be an integer from 1 to 10/, String(maxWaveSize))
+  }
+})
+
+test('planWave keeps held tasks and dependency ordering with an explicit width', () => {
+  const tasks = [
+    task('A'), task('B', { dependsOn: ['A'] }), task('C'), task('D'),
+    task('E', { dependsOn: ['D'] }), task('F'),
+  ]
+  const plan = planWave(planInput({ tasks, stopped: ['A'], maxWaveSize: 2 }), 4)
+
+  assert.equal(plan.kind, 'wave')
+  assert.deepEqual(idsOf((plan as WaveResult).wave), ['C', 'D'])
+  assert.deepEqual((plan as WaveResult).held, ['B'])
+  assert.deepEqual((plan as WaveResult).remaining, ['E', 'F'])
+})
+
+test('planWave still rejects write conflicts with an explicit width', () => {
+  const tasks = [task('A', { writes: ['shared.ts'] }), task('B', { writes: ['shared.ts'] })]
+  assert.match(problemOf(planInput({ tasks, maxWaveSize: 1 })), /both write "shared\.ts"/)
+})
+
 test('planWave accepts a task with checks', () => {
   const wave = waveOf(planInput({ tasks: [task('A', { checks: ['node --test tests/a.test.mjs'] })] }))
   assert.deepEqual(wave.wave[0].checks, ['node --test tests/a.test.mjs'])

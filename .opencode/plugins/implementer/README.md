@@ -21,6 +21,7 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
 - `completed` and `stopped`: the ids of the tasks from earlier waves.
 - `tasks`: each task has `id`, `title`, `brief`, `tier`, `agentType`, `writes`, `dependsOn` and `acceptance`. A task can also have `checks`, an array of shell commands.
 - `reviewTier`: optional. The tier in `models` whose model reviews every task of the wave. Without it, the reviewer uses `openai/hard`.
+- `maxWaveSize`: optional integer from 1 to 10. It limits ready-task selection only.
 - `proofTimeoutSeconds`: optional, 1200 by default.
 - `childTimeoutSeconds`: optional, 1800 by default.
 - `checkTimeoutSeconds`: optional, 600 by default.
@@ -37,18 +38,21 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
    - a tier with no model in `models`
    - a `checks` field that is not an array of non-empty strings
    - a `reviewTier` that is empty or has no model in `models`
+   - a `maxWaveSize` that is not an integer from 1 to 10
    - both proof forms, neither proof form, or an invalid proof plan
-2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It runs the tasks whose dependencies are all in `completed`, up to the hard limit from `rate-guard/config.json`. Without that file, the limit is 2. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
+2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It selects ready tasks in plan order, up to `maxWaveSize` when present. Otherwise it uses the hard limit loaded at setup. Without the configuration file, the limit is 2. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
 3. The tool switches the root session to `build` and reads the working directory of the root session. The result field `rootAgentSwitch` reports `switched`, `already-build` or `failed: <message>`. If the root session has no working directory, the tool returns `aborted` with a reason.
 4. The tasks of the wave run in parallel. For each task, the tool creates an implementer child session with the model of the task tier. The prompt holds a subagent preamble, the implementer template, the task fields, the base SHA, a rule against git writes, and the reply format.
-5. If the task has `checks`, the tool runs them one after another with `sh -c` in the working directory. It stops at the first failure. Each check gets `checkTimeoutSeconds` and runs once more if it times out. If a check fails, the tool skips the review and starts a correction round. The round carries the failing command and the last 40 lines of its output. The implementer prompt lists the checks, so the implementer can run them first.
+5. If the task has `checks`, the tool runs them one after another with `sh -c` in the working directory. It stops at the first failure. Each attempt gets `checkTimeoutSeconds`. The tool retries a timeout once only after confirmed cleanup and while admission stays open. If a check fails, the tool skips the review and starts a correction round. The round carries the failing command and its output tail. The implementer prompt lists the checks, so the implementer can run them first.
 6. The tool then collects change evidence before it requests a reviewer slot. The read-only reviewer receives the task, the implementer report, and the evidence. The reviewer must not run shell commands.
 7. If the verdict is `FAIL`, the tool starts a new implementer session with the findings in a correction round. The session reads the earlier edits from the working tree. The checks and a new review follow. The tool allows 2 correction rounds in all, for failed checks and failed reviews together. A task therefore gets at most 3 implementer sessions.
-8. After the wave, the tool runs the gate, but only if at least one task passed its review. If no task did, the result is `completed` and `gate` is `null`.
+8. After the wave, the tool runs the gate, but only if at least one task passed its review. If no task did and no abort occurred, the result is `completed` and `gate` is `null`.
 
 ### Child sessions
 
 Each child session ends with a fenced `json` block in its last assistant message. The tool reads the last such block. The implementer block needs `status`, `summary`, `tddEvidence`, `concerns` and `environmentFailures`. The reviewer block needs `verdict` and `findings`.
+
+The optional `priorTddEvidence` records up to two earlier accepted implementer claims per task in this call. Each entry names its round and session, retains at most 8 KiB, and marks truncation. Corrections and reviewers receive these claims as untrusted data, not verified evidence. A reviewer must confirm that historical RED covers the same behaviour. Corrections still need fresh GREEN, current Git evidence, checks and independent review. New behaviour needs a new RED. `report` remains the latest report. If its TDD evidence exceeds the JSON serialisation limit, the result replaces that evidence with an omission notice.
 
 A child run fails with one of these reasons:
 
@@ -100,7 +104,11 @@ For example, if `check-alpha` and `check-beta` are independent and `verify-integ
 }
 ```
 
-The gate runs each proof command with `sh -c` in the working directory. Each command that times out after `proofTimeoutSeconds` runs once more. Ordinary failures are not retried. If a command times out again, its entry has `exitCode` of `null` and the reason `environment-timeout`. Each entry keeps the last 40 lines of output.
+The gate runs each proof command with `sh -c` in the working directory. If a proof reaches its deadline of `proofTimeoutSeconds`, the gate runs it once more only after confirmed cleanup and while admission stays open. Ordinary failures, cancellation and uncertain cleanup are not retried. If the retry also times out with confirmed cleanup, its entry has `exitCode` of `null` and the reason `environment-timeout`. If retry cleanup is unconfirmed, the entry reports `shell-cleanup-unconfirmed` and the wave aborts. Each entry keeps up to 40 lines and 64 KiB of output. Byte-limit truncation is marked. Line-only truncation is marked only when cleanup is unconfirmed.
+
+On timeout or cancellation, the tool sends `SIGTERM` only while the process group leader remains its live child. After 250 ms it can send `SIGKILL` under the same condition. It allows another 500 ms to confirm natural pipe closure and the group's disappearance. The deadline bounds each attempt under normal Node scheduling, not the whole wave. It does not guarantee cleanup of descendants that escaped the group.
+
+If cleanup cannot be confirmed, the tool closes admission for the wave and returns `aborted` with `reason: 'shell-cleanup-unconfirmed'`. Already started peers finish their current phase but do not advance. Tasks are not marked verified. If the gate has not started, `gate` is `null`. Otherwise, the gate retains started command results and attempts independent Git diagnostics within one second total. Unavailable diagnostic values are `null` and `gitErrors` records failures. The gate reports any observed HEAD movement. A simultaneous cancellation is reported separately.
 
 Each proof command gets a closed standard input, so a command that waits for input ends instead of hanging until the timeout. The gate counts a command as finished when its output closes, not when the shell exits. A background process that inherits the output, such as a port-forward or a test server started with `&`, keeps the gate waiting. If the output closes 1 second or more after the shell exits, the entry has `waitedAfterExitMs` with that wait.
 
@@ -118,21 +126,23 @@ The wave status follows from the gate:
 
 - `completed`: the gate passed, or it did not run.
 - `gate-failed`: a proof command failed or a changed path is unattributed. `gate.unattributed` contains only unattributed paths.
-- `aborted`: HEAD moved, which means that a subagent committed. The reason says so. A cancelled call also gives `aborted` with the reason `cancelled`, and the gate does not run.
+- `aborted`: HEAD moved, the call was cancelled, or shell cleanup was unconfirmed. The reason identifies the cause.
 
 The result holds `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `rootAgentSwitch`.
 
+Started waves also return `timings`, with monotonic elapsed milliseconds for the total and started phases. Task rounds separate hard admission, child execution, checks and review evidence. Gate shell, Git and individual attempts have separate entries. Attempts identify their position and outcome. Skipped phases are absent, and overlapping durations must not be added to infer the total. Timings contain no commands, output or prompts.
+
 ## Configuration
 
-The plugin reads `../rate-guard/config.json` at setup, in the folder of the rate-guard plugin. It uses the key `maxConcurrentHardSubagents`, a whole number from 1 to 10. The value sets how many child sessions with the `openai/hard` model can run at the same time. It also sets the largest number of tasks in one wave.
+The plugin reads `../rate-guard/config.json` at setup, in the folder of the rate-guard plugin. It uses the key `maxConcurrentHardSubagents`, a whole number from 1 to 10. The value sets how many child sessions with the `openai/hard` model can run at the same time. It also sets the default wave width when `maxWaveSize` is omitted.
 
 The plugin logs a warning and uses the limit 2 in two cases. Either the file is missing or unreadable, or the key is not a whole number from 1 to 10.
 
-The plugin has no other setting. The model of each tier and the timeouts come from the tool arguments.
+The plugin has no other setting. The model of each tier, wave width and timeouts come from the tool arguments.
 
 ## State
 
-The plugin writes the wave progress files and the gate log `progress/gate.log` in its own folder. The gate log grows with every wave; delete it whenever you like. Its only other state is the slot count of the semaphore in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
+The plugin writes a temporary wave progress file and removes it when the wave ends. The gate log `progress/gate.log` grows with every wave. You can delete it. TDD history and semaphore state live in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
 
 ## Installation
 
@@ -156,12 +166,12 @@ The plugin also reads the two templates of the skill `subagent-driven-developmen
 
 ## Known limits
 
-- The gate stops a timed-out proof command by sending only `SIGTERM` to its process group. It sends no stronger signal.
 - The evidence is cumulative. It is not an atomic snapshot or proof of authorship. The 64 MiB limit bounds evidence collection, not model input.
-- The tool runs at most as many tasks per call as the hard limit. Call it again for the `remaining` tasks. The limit is read at setup, so a later `/hard-limit` change applies to the wave size after a restart.
+- Call the tool again for the `remaining` tasks. The default width is read at setup, so a later `/hard-limit` change applies to that default after a restart.
 - The tasks of a wave share the working tree, so a check can see the half-done edits of another task. Keep checks on the task's own `writes`.
+- Opt in to a wider wave only when the independent tasks and their checks can safely share the environment. The hard semaphore is unchanged.
 - The checks have no row in the progress panel. Their results are in the task result.
-- Only a model that is exactly `openai/hard` takes a slot. Other models are not limited, so a wave with another `reviewTier` is not limited either.
+- Only a model that is exactly `openai/hard` takes a slot. Other models are not limited by that semaphore.
 - A task whose third review still fails is `stopped`. The tool does not retry it in the same call.
 - The gate does not run if no task reached `reviewed`.
 - The gate compares changed paths with `writes` exactly, even when the evidence includes descendants of a declared directory.

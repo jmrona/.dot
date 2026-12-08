@@ -262,6 +262,7 @@ export function buildImplementWaveSchemas(schema: SchemaModule): { input: unknow
     childTimeoutSeconds: schema.optional(schema.Number),
     checkTimeoutSeconds: schema.optional(schema.Number),
     reviewTier: schema.optional(schema.String),
+    maxWaveSize: schema.optional(schema.Number),
   })
   return { input, output: schema.String }
 }

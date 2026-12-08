@@ -650,6 +650,105 @@ function decodeRegisteredInput(tool: ToolDefinition, input: unknown): unknown {
   return Schema.decodeUnknownSync(tool.input as Schema.Decoder<unknown>)(input)
 }
 
+test('registered wave selects a wider wave without exceeding hard slots', { timeout: 10000 }, async (t) => {
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const bothWaiting = Promise.withResolvers<void>()
+  const thirdQueued = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let active = 0
+  let peak = 0
+  let reservations = 0
+  const { api, tools, calls } = createFakeApi({
+    directory,
+    replies: (prompt) => prompt.includes('## Task under review') ? PASS_REPLY : DONE_REPLY,
+    wait: async () => {
+      active += 1
+      peak = Math.max(peak, active)
+      if (active === 2) bothWaiting.resolve()
+      await release.promise
+      active -= 1
+    },
+  })
+  const semaphore = createSlotSemaphore(2, async () => {
+    reservations += 1
+    return true
+  })
+  const acquisitions: string[] = []
+  const acquire = semaphore.acquire
+  semaphore.acquire = (sessionID, callID, signal) => {
+    acquisitions.push(callID)
+    const waiting = acquire(sessionID, callID, signal)
+    if (callID === 'T3:implement:0') thirdQueued.resolve()
+    return waiting
+  }
+  await registerImplementWave({
+    api, semaphore, prompts: await readPromptTemplates(PROMPT_TEMPLATE_DIRECTORY),
+    runGate, progressDirectory: createProgressDirectory(), maxWaveSize: 2,
+  }, buildImplementWaveSchemas(Schema as unknown as SchemaModule))
+  const [first] = validInput().tasks as object[]
+  const tasks = ['T1', 'T2', 'T3'].map((id) => ({ ...first, id, writes: [`src/${id}.ts`] }))
+  const decoded = decodeRegisteredInput(tools[0], validInput({
+    baseSha, tasks, models: { standard: 'openai/hard' }, proofCommands: [], maxWaveSize: 3,
+  }))
+  assert.equal((decoded as { maxWaveSize: number }).maxWaveSize, 3)
+  const execution = tools[0].execute(decoded, rootContext())
+  try {
+    await Promise.race([
+      Promise.all([bothWaiting.promise, thirdQueued.promise]),
+      sleep(3000, undefined, { ref: false }).then(() => assert.fail('Three tasks must reach the two-slot barrier')),
+    ])
+    assert.equal(reservations, 2, 'The third task must not reserve a hard slot while two peers are waiting')
+    assert.equal(calls.filter((call) => call.method === 'session.create').length, 2)
+  } finally {
+    release.resolve()
+    await execution
+  }
+  const result = JSON.parse((await execution).output)
+
+  assert.deepEqual(result.wave, ['T1', 'T2', 'T3'])
+  assert.deepEqual(result.remaining, [])
+  assert.ok(acquisitions.includes('T3:implement:0'))
+  assert.equal(peak, 2)
+  assert.equal(result.tasks.T3.state, 'verified')
+})
+
+test('registered wave rejects invalid widths before effects', async (t) => {
+  const { tool, directory, baseSha, calls } = await registeredToolFor(t)
+  const [task] = validInput().tasks as object[]
+  const marker = 'printf unexpected > shell-marker'
+  for (const maxWaveSize of [0, -1, 11, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null]) {
+    const input = validInput({ baseSha, tasks: [{ ...task, checks: [marker] }], proofCommands: [marker], maxWaveSize })
+    if (typeof maxWaveSize !== 'number') assert.throws(() => decodeRegisteredInput(tool, input))
+    const decoded = typeof maxWaveSize === 'number' ? decodeRegisteredInput(tool, input) : input
+    const result = JSON.parse((await tool.execute(decoded, rootContext())).output)
+    assert.equal(result.status, 'invalid-args', String(maxWaveSize))
+    assert.match(result.problem, /^args\.maxWaveSize must be an integer from 1 to 10/)
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(existsSync(join(directory, 'shell-marker')), false)
+})
+
+test('registered wave preserves the configured default and accepts both width boundaries', async () => {
+  const fixture = createDependencies({ replies: (prompt) => prompt.includes('## Task under review') ? PASS_REPLY : DONE_REPLY })
+  await registerImplementWave(
+    { ...fixture.dependencies, maxWaveSize: 3 },
+    buildImplementWaveSchemas(Schema as unknown as SchemaModule),
+  )
+  const [first] = validInput().tasks as object[]
+  const tasks = Array.from({ length: 11 }, (_, index) => {
+    const id = `T${index + 1}`
+    return { ...first, id, writes: [`src/${id}.ts`] }
+  })
+  for (const [width, expected] of [[undefined, 3], [1, 1], [10, 10]] as const) {
+    const input = validInput({ tasks, proofCommands: [], ...(width === undefined ? {} : { maxWaveSize: width }) })
+    const decoded = decodeRegisteredInput(fixture.tools[0], input)
+    const result = JSON.parse((await fixture.tools[0].execute(decoded, rootContext())).output)
+    assert.equal(result.wave.length, expected, String(width))
+    assert.equal(result.remaining.length, tasks.length - expected, String(width))
+    assert.equal(result.status, 'completed', String(width))
+  }
+})
+
 function inputWithoutProof(overrides: Record<string, unknown>): Record<string, unknown> {
   const { proofCommands, ...input } = validInput()
   return { ...input, ...overrides }
