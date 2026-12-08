@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import fsPromises, { readFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { after, test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -651,9 +652,18 @@ function decodeRegisteredInput(tool: ToolDefinition, input: unknown): unknown {
   return Schema.decodeUnknownSync(tool.input as Schema.Decoder<unknown>)(input)
 }
 
-async function isolatedSetup(t: TestContext, directory: string, existingLog: boolean): Promise<{ tool: ToolDefinition; logFile: string }> {
+interface IsolatedSetupOptions {
+  readonly existingLog?: boolean
+  readonly hardLimit?: number
+  readonly replies?: FakeApiOptions['replies']
+}
+
+async function isolatedSetup(
+  t: TestContext, directory: string,
+  { existingLog = false, hardLimit = 2, replies = [DONE_REPLY, PASS_REPLY] }: IsolatedSetupOptions = {},
+): Promise<{ tool: ToolDefinition; logFile: string }> {
   const source = join(dirname(fileURLToPath(import.meta.url)), '../..')
-  const root = mkdtempSync(join(tmpdir(), 'implementer-setup-'))
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'implementer-setup-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   for (const plugin of ['implementer', 'rate-guard', 'mode-switch']) {
     const sourceDirectory = join(source, 'plugins', plugin)
@@ -663,7 +673,7 @@ async function isolatedSetup(t: TestContext, directory: string, existingLog: boo
       copyFileSync(join(sourceDirectory, file), join(targetDirectory, file))
     }
   }
-  writeFileSync(join(root, 'plugins/rate-guard/config.json'), '{"maxConcurrentHardSubagents":2}')
+  writeFileSync(join(root, 'plugins/rate-guard/config.json'), JSON.stringify({ maxConcurrentHardSubagents: hardLimit }))
   const prompts = join(root, 'skills/subagent-driven-development')
   mkdirSync(prompts, { recursive: true })
   for (const file of ['implementer-prompt.md', 'reviewer-prompt.md']) {
@@ -676,13 +686,13 @@ async function isolatedSetup(t: TestContext, directory: string, existingLog: boo
     writeFileSync(logFile, 'existing scratch log\n')
   }
   const { default: plugin } = await import(pathToFileURL(join(root, 'plugins/implementer/index.ts')).href)
-  const { api, tools } = createFakeApi({ directory, replies: [DONE_REPLY, PASS_REPLY] })
+  const { api, tools } = createFakeApi({ directory, replies })
   await plugin.setup(api)
   assert.equal(tools[0]?.name, 'implement_wave')
   return { tool: tools[0], logFile }
 }
 
-test('default setup returns proof results without creating or appending a gate log', { timeout: 30000 }, async (t) => {
+function isolateSetupGitEnvironment(t: TestContext): void {
   const inheritedGitEnvironment = Object.entries(process.env).filter(([name]) => name.startsWith('GIT_'))
   t.after(() => {
     for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
@@ -692,10 +702,14 @@ test('default setup returns proof results without creating or appending a gate l
   process.env.GIT_CONFIG_GLOBAL = '/dev/null'
   process.env.GIT_CONFIG_NOSYSTEM = '1'
   process.env.GIT_OPTIONAL_LOCKS = '0'
+}
+
+test('default setup returns proof results without creating or appending a gate log', { timeout: 30000 }, async (t) => {
+  isolateSetupGitEnvironment(t)
   const observedLogs: (string | null)[] = []
   for (const existing of [false, true]) {
     const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
-    const { tool, logFile } = await isolatedSetup(t, directory, existing)
+    const { tool, logFile } = await isolatedSetup(t, directory, { existingLog: existing })
     const proofCommands = ['printf proof-output', 'printf failure-output; exit 7']
     const input = decodeRegisteredInput(tool, validInput({ baseSha, proofCommands }))
     const output = await tool.execute(input, rootContext())
@@ -717,6 +731,154 @@ test('default setup returns proof results without creating or appending a gate l
     observedLogs.push(existsSync(logFile) ? readFileSync(logFile, 'utf8') : null)
   }
   assert.deepEqual(observedLogs, [null, 'existing scratch log\n'])
+})
+
+test('default setup uses the configured width when the registered input omits it', async (t): Promise<void> => {
+  isolateSetupGitEnvironment(t)
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const { tool } = await isolatedSetup(t, directory, {
+    hardLimit: 3,
+    replies: (prompt) => prompt.includes('## Task under review') ? PASS_REPLY : DONE_REPLY,
+  })
+  const [template] = validInput().tasks as object[]
+  const tasks = ['T3', 'T1', 'T5', 'T2', 'T4'].map((id) => ({ ...template, id, writes: [`src/${id}.ts`] }))
+  const decoded = decodeRegisteredInput(tool, validInput({ baseSha, tasks, proofCommands: [] }))
+
+  const result = JSON.parse((await tool.execute(decoded, rootContext())).output)
+
+  assert.deepEqual(result.wave, ['T3', 'T1', 'T5'], 'The configured width must govern selection in plan order')
+  assert.deepEqual(result.remaining, ['T2', 'T4'])
+  assert.equal(result.status, 'completed')
+})
+
+function setupProofBarrier(directory: string): { command: string; ready: string; release: string } {
+  const ready = join(directory, '.git', 'proof-ready')
+  const release = join(directory, '.git', 'proof-release')
+  const command = [
+    `: > ${quoteGitFixtureArgument(ready)} || exit 8`,
+    'attempts=0',
+    `until test -f ${quoteGitFixtureArgument(release)}; do`,
+    '[ "$attempts" -lt 1000 ] || exit 9; attempts=$((attempts + 1)); sleep 0.01',
+    'done',
+  ].join('\n')
+  return { command, ready, release }
+}
+
+const RESULT_TIMING_FIELDS = /"(?:timings|totalMs|startMs|durationMs)"\s*:/
+
+interface SetupProgressWrite {
+  readonly path: string
+  readonly contents: string
+}
+
+interface SetupProgressObservation {
+  readonly writes: readonly SetupProgressWrite[]
+  readonly publishedBeforeReplacement: readonly string[]
+  readonly publishedBeforeRemoval: readonly string[]
+  readonly isProgressPath: (path: string) => boolean
+}
+
+function recordSetupProgressWrites(t: TestContext, directory: string): readonly SetupProgressWrite[] {
+  const writes: SetupProgressWrite[] = []
+  const writeFile = fsPromises.writeFile
+  t.mock.method(fsPromises, 'writeFile', async (...args: Parameters<typeof writeFile>): Promise<void> => {
+    await writeFile(...args)
+    const [path] = args
+    if (typeof path === 'string' && path.startsWith(`${directory}${sep}`)) {
+      writes.push({ path, contents: await readFile(path, 'utf8') })
+    }
+  })
+  return writes
+}
+
+function observeSetupProgress(t: TestContext, file: string): SetupProgressObservation {
+  const writes = recordSetupProgressWrites(t, dirname(file))
+  const publishedSources = new Set<string>()
+  const publishedBeforeReplacement: string[] = []
+  const publishedBeforeRemoval: string[] = []
+  const { rename, rm } = fsPromises
+  t.mock.method(fsPromises, 'rename', async (...args: Parameters<typeof rename>): Promise<void> => {
+    const [source, destination] = args
+    if (destination === file) {
+      if (typeof source === 'string') publishedSources.add(source)
+      if (existsSync(file)) publishedBeforeReplacement.push(readFileSync(file, 'utf8'))
+    }
+    await rename(...args)
+  })
+  t.mock.method(fsPromises, 'rm', async (...args: Parameters<typeof rm>): Promise<void> => {
+    try {
+      if (args[0] === file) publishedBeforeRemoval.push(readFileSync(file, 'utf8'))
+    } finally {
+      await rm(...args)
+    }
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  })
+  return {
+    writes, publishedBeforeReplacement, publishedBeforeRemoval,
+    isProgressPath: (path: string): boolean => path === file || publishedSources.has(path),
+  }
+}
+
+function assertSetupProgressWrites(
+  { writes, publishedBeforeReplacement, publishedBeforeRemoval, isProgressPath }: SetupProgressObservation,
+): void {
+  const snapshots = writes.map(({ path, contents }, index): WaveProgress => {
+    assert.ok(isProgressPath(path), `Unexpected progress write to ${path}`)
+    const snapshot: WaveProgress = JSON.parse(contents)
+    assert.doesNotMatch(contents, RESULT_TIMING_FIELDS,
+      `Result timings must not leak into progress write ${index + 1} (Gate ${snapshot.gate.state})`)
+    return snapshot
+  })
+  assert.equal(snapshots.length, 9, 'Expected only the initial progress write, three per child, and two for Gate')
+  assert.equal(snapshots.at(-1)?.gate.state, 'passed', 'Progress capture must include the final Gate snapshot')
+  assert.equal(publishedBeforeReplacement.length, snapshots.length - 1, 'Expected to read every progress snapshot before replacement')
+  for (const [index, snapshot] of publishedBeforeReplacement.entries()) {
+    assert.doesNotMatch(snapshot, RESULT_TIMING_FIELDS,
+      `Result timings must not leak into published progress snapshot ${index + 1} before replacement`)
+  }
+  assert.equal(publishedBeforeRemoval.length, 1, 'Expected to read the published progress snapshot immediately before removal')
+  const [finalSnapshot] = publishedBeforeRemoval
+  assert.doesNotMatch(finalSnapshot, RESULT_TIMING_FIELDS, 'Result timings must not leak into the final published progress snapshot')
+  assert.equal((JSON.parse(finalSnapshot) as WaveProgress).gate.state, 'passed')
+}
+
+test('default setup returns timings without persisting them in progress', { timeout: 30000 }, async (t): Promise<void> => {
+  isolateSetupGitEnvironment(t)
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  const { tool, logFile } = await isolatedSetup(t, directory)
+  const progressDirectory = dirname(logFile)
+  const progressFile = join(progressDirectory, 'root.json')
+  const progressObservation = observeSetupProgress(t, progressFile)
+  const { command, ready, release } = setupProofBarrier(directory)
+  const decoded = decodeRegisteredInput(tool, validInput({ baseSha, proofCommands: ['true', command], proofTimeoutSeconds: 15 }))
+  const execution = tool.execute(decoded, rootContext())
+
+  try {
+    await Promise.race([
+      waitForGitBoundary(() => existsSync(ready), 'The second proof must reach the observation point'),
+      execution.then(() => assert.fail('The wave ended before progress could be read')),
+    ])
+    const progress = await waitForProgressFile(progressFile)
+    assert.equal(progress.gate.state, 'running')
+    assert.doesNotMatch(JSON.stringify(progress), RESULT_TIMING_FIELDS, 'Result timings must not leak into live progress')
+    assert.deepEqual(readdirSync(progressDirectory).filter((name) => !progressObservation.isProgressPath(join(progressDirectory, name))), [])
+  } finally {
+    writeFileSync(release, '')
+    await execution
+  }
+
+  const result = JSON.parse((await execution).output)
+  const timings: WaveTimings = result.timings
+  assert.equal(result.status, 'completed')
+  assert.ok(Number.isFinite(timings.totalMs) && timings.totalMs >= 0)
+  assert.deepEqual(timings.phases.filter(({ phase }) => phase === 'gate-attempt').map(({ outcome }) => outcome), ['success', 'success'])
+  assertSetupProgressWrites(progressObservation)
+  assert.equal(existsSync(progressFile), false)
+  assert.deepEqual(readdirSync(progressDirectory), [], 'No progress files must remain after completion')
 })
 
 test('registered wave selects a wider wave without exceeding hard slots', { timeout: 10000 }, async (t) => {

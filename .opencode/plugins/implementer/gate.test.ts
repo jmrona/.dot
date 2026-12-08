@@ -411,6 +411,36 @@ test('records an environment timeout after a command times out twice', async () 
   assert.equal(result.passed, false)
 })
 
+test('does not probe or signal the group after ordinary proof close', async (t): Promise<void> => {
+  const kill = t.mock.method(process, 'kill', (_pid: number, _signal?: NodeJS.Signals | number): true => true)
+  const command = 'printf completed'
+
+  const result = await runGate(input({ proofCommands: [command] }))
+
+  assert.deepEqual(kill.mock.calls.map(({ arguments: args }) => args), [], 'Ordinary proof close must not call process.kill')
+  assert.deepEqual(result.commands, [{ command, exitCode: 0, outputTail: 'completed' }])
+})
+
+test('does not retry a naturally closed proof when the group probe returns EPERM', async (t): Promise<void> => {
+  const proofTimeoutSeconds = 5
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const kill = t.mock.method(process, 'kill', (_pid: number, signal?: NodeJS.Signals | number): true => {
+    if (signal === 0) throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' })
+    return true
+  })
+  const command = `printf x >> ${scratchPath('attempts')}; printf completed`
+
+  const running = runGate(input({ proofCommands: [command], proofTimeoutSeconds }))
+  now = proofTimeoutSeconds * 1000 + 1
+  const result = await running
+
+  assert.equal(readFileSync(join(scratch, 'attempts'), 'utf8'), 'x', 'EPERM must not authorise a retry')
+  assert.ok(kill.mock.calls.some(({ arguments: [pid, signal] }) => pid < 0 && signal === 0), 'The closed proof group must be probed')
+  assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+  assert.deepEqual(result.commands, [{ command, exitCode: null, outputTail: 'completed', reason: 'shell-cleanup-unconfirmed' }])
+})
+
 test('retries a TERM-resistant proof only after its original process is killed', async (t) => {
   const pid = scratchPath('pid')
   const command = `if test -s ${pid}; then ${processHasExited(pid)} && echo retried; else ${termResistantCommand()}; fi`
@@ -695,6 +725,25 @@ test('keeps the unsafe proof result when neither diagnostic Git read succeeds', 
   assert.match(result.gitErrors?.head ?? '', /git rev-parse HEAD failed/)
   assert.match(result.gitErrors?.status ?? '', /git status --porcelain -uall failed/)
   assert.deepEqual(result.commands, [{ command: proof, exitCode: null, outputTail: 'inherited', reason: 'shell-cleanup-unconfirmed' }])
+})
+
+test('retains moved HEAD when only unsafe Git status fails', async (): Promise<void> => {
+  git('commit', '--allow-empty', '-qm', 'Move fixture HEAD')
+  const finalHead = git('rev-parse', 'HEAD')
+  writeFileSync(join(directory, '.git', 'index'), 'invalid index\n')
+  const admission = new AbortController()
+  admission.abort()
+
+  const result = await runGate({ ...input(), admission })
+
+  assert.equal(result.headSha, finalHead, 'A failed Git status must not discard the final HEAD')
+  assert.equal(result.headMoved, true)
+  assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+  assert.equal(result.passed, false)
+  assert.equal(result.changedPaths, null)
+  assert.equal(result.unattributed, null)
+  assert.deepEqual(Object.keys(result.gitErrors ?? {}), ['status'])
+  assert.match(result.gitErrors?.status ?? '', /git status --porcelain -uall failed[\s\S]*index/)
 })
 
 test('does not refresh the Git index during unsafe Gate diagnostics', async () => {
