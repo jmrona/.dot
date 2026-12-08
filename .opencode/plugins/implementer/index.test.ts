@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { after, test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { Schema } from 'effect'
 
@@ -649,6 +650,74 @@ function decodeRegisteredInput(tool: ToolDefinition, input: unknown): unknown {
   assert.ok(Schema.isSchema(tool.input))
   return Schema.decodeUnknownSync(tool.input as Schema.Decoder<unknown>)(input)
 }
+
+async function isolatedSetup(t: TestContext, directory: string, existingLog: boolean): Promise<{ tool: ToolDefinition; logFile: string }> {
+  const source = join(dirname(fileURLToPath(import.meta.url)), '../..')
+  const root = mkdtempSync(join(tmpdir(), 'implementer-setup-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const plugin of ['implementer', 'rate-guard', 'mode-switch']) {
+    const sourceDirectory = join(source, 'plugins', plugin)
+    const targetDirectory = join(root, 'plugins', plugin)
+    mkdirSync(targetDirectory, { recursive: true })
+    for (const file of readdirSync(sourceDirectory).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {
+      copyFileSync(join(sourceDirectory, file), join(targetDirectory, file))
+    }
+  }
+  writeFileSync(join(root, 'plugins/rate-guard/config.json'), '{"maxConcurrentHardSubagents":2}')
+  const prompts = join(root, 'skills/subagent-driven-development')
+  mkdirSync(prompts, { recursive: true })
+  for (const file of ['implementer-prompt.md', 'reviewer-prompt.md']) {
+    copyFileSync(join(source, 'skills/subagent-driven-development', file), join(prompts, file))
+  }
+  symlinkSync(join(source, 'node_modules'), join(root, 'node_modules'))
+  const logFile = join(root, 'plugins/implementer/progress/gate.log')
+  if (existingLog) {
+    mkdirSync(dirname(logFile), { recursive: true })
+    writeFileSync(logFile, 'existing scratch log\n')
+  }
+  const { default: plugin } = await import(pathToFileURL(join(root, 'plugins/implementer/index.ts')).href)
+  const { api, tools } = createFakeApi({ directory, replies: [DONE_REPLY, PASS_REPLY] })
+  await plugin.setup(api)
+  assert.equal(tools[0]?.name, 'implement_wave')
+  return { tool: tools[0], logFile }
+}
+
+test('default setup returns proof results without creating or appending a gate log', { timeout: 30000 }, async (t) => {
+  const inheritedGitEnvironment = Object.entries(process.env).filter(([name]) => name.startsWith('GIT_'))
+  t.after(() => {
+    for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
+    Object.assign(process.env, Object.fromEntries(inheritedGitEnvironment))
+  })
+  for (const [name] of inheritedGitEnvironment) delete process.env[name]
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+  process.env.GIT_CONFIG_NOSYSTEM = '1'
+  process.env.GIT_OPTIONAL_LOCKS = '0'
+  const observedLogs: (string | null)[] = []
+  for (const existing of [false, true]) {
+    const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+    const { tool, logFile } = await isolatedSetup(t, directory, existing)
+    const proofCommands = ['printf proof-output', 'printf failure-output; exit 7']
+    const input = decodeRegisteredInput(tool, validInput({ baseSha, proofCommands }))
+    const output = await tool.execute(input, rootContext())
+    const result = JSON.parse(output.output)
+
+    assert.equal(result.status, 'gate-failed')
+    assert.equal(result.tasks.T1.state, 'reviewed')
+    assert.deepEqual(result.gate.commands.map(({ command, exitCode, outputTail }: GateResult['commands'][number]) => ({
+      command, exitCode, outputTail,
+    })), [
+      { command: proofCommands[0], exitCode: 0, outputTail: 'proof-output' },
+      { command: proofCommands[1], exitCode: 7, outputTail: 'failure-output' },
+    ])
+    const timings: WaveTimings = result.timings
+    assert.ok(timings.totalMs >= 0)
+    const attempts = timings.phases.filter(({ phase }) => phase === 'gate-attempt')
+    assert.deepEqual(attempts.map(({ outcome }) => outcome), ['success', 'failure'])
+    assert.ok(attempts.every(({ durationMs }) => typeof durationMs === 'number' && durationMs >= 0))
+    observedLogs.push(existsSync(logFile) ? readFileSync(logFile, 'utf8') : null)
+  }
+  assert.deepEqual(observedLogs, [null, 'existing scratch log\n'])
+})
 
 test('registered wave selects a wider wave without exceeding hard slots', { timeout: 10000 }, async (t) => {
   const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))

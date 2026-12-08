@@ -110,9 +110,9 @@ On timeout or cancellation, the tool sends `SIGTERM` only while the process grou
 
 If cleanup cannot be confirmed, the tool closes admission for the wave and returns `aborted` with `reason: 'shell-cleanup-unconfirmed'`. Already started peers finish their current phase but do not advance. Tasks are not marked verified. If the gate has not started, `gate` is `null`. Otherwise, the gate retains started command results and attempts independent Git diagnostics within one second total. Unavailable diagnostic values are `null` and `gitErrors` records failures. The gate reports any observed HEAD movement. A simultaneous cancellation is reported separately.
 
-Each proof command gets a closed standard input, so a command that waits for input ends instead of hanging until the timeout. The gate counts a command as finished when its output closes, not when the shell exits. A background process that inherits the output, such as a port-forward or a test server started with `&`, keeps the gate waiting. If the output closes 1 second or more after the shell exits, the entry has `waitedAfterExitMs` with that wait.
+Each proof command gets a closed standard input, so a command that waits for input ends instead of hanging until the timeout. A background process that inherits the output, such as a port-forward or a test server started with `&`, can keep the gate waiting. If settlement occurs 1 second or more after the shell exits, the entry has `waitedAfterExitMs` with that elapsed time. Settlement can follow bounded cleanup rather than natural output closure.
 
-While the gate runs, it appends each command, its output, its exit and its duration to `progress/gate.log` in the plugin folder. Follow it with `tail -f ~/.config/opencode/plugins/implementer/progress/gate.log`. Commands of one stage write to the log at the same time, so their output lines can interleave. The `START`, `EXIT` and `END` lines name their command.
+The default gate does not write raw command output to a file. The result retains command exit codes, output tails and timings.
 
 In staged `proofStages` mode, `gate.commands` contains only attempted commands, including commands that fail or fail to launch, in declared order. Skipped commands have no result. In legacy `proofCommands` mode, a synchronous launch exception can reject the gate without a `gate.commands` response.
 
@@ -142,7 +142,7 @@ The plugin has no other setting. The model of each tier, wave width and timeouts
 
 ## State
 
-The plugin writes a temporary wave progress file and removes it when the wave ends. The gate log `progress/gate.log` grows with every wave. You can delete it. TDD history and semaphore state live in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
+The plugin writes a temporary wave progress file and removes it when the wave ends. TDD history and semaphore state live in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
 
 ## Installation
 
