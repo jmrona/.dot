@@ -9,7 +9,7 @@ import { createSlotSemaphore } from '../rate-guard/semaphore.ts'
 import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
 import type { ChildRunResult, ChildRunSpec } from './child-session.ts'
 import type { ChecksInput, GateCommandResult, GateInput, GateResult } from './gate.ts'
-import { runGate as runGateInShell } from './gate.ts'
+import { runChecks as runChecksInShell, runGate as runGateInShell } from './gate.ts'
 import { startWave } from './progress.ts'
 import type { ProgressRecorder, WaveProgress } from './progress.ts'
 import type { WavePlan } from './wave-plan.ts'
@@ -293,8 +293,9 @@ describe('runWave', () => {
   it('passes the base SHA, proof commands and attributable paths to the gate', async () => {
     const { dependencies, gate } = dependenciesFor([DONE, PASS])
     await runWave(buildPlan(), dependencies)
-    const { admission, ...input } = gate.inputs[0]
+    const { admission, startTiming, ...input } = gate.inputs[0]
     assert.equal(admission?.signal.aborted, false)
+    assert.equal(typeof startTiming, 'function')
     assert.deepEqual(input, {
       directory: defaultRepository.directory, baseSha: BASE_SHA, proofCommands: ['npm test'], proofTimeoutSeconds: 1200,
       attributablePaths: ['notes.md', 'src/T1.ts'],
@@ -606,22 +607,23 @@ describe('runWave task checks', () => {
     const task = { ...plan.wave[0], checks: ['sleep 2 & echo inherited'] }
     const queued = { ...plan.wave[1], tier: 'hard' }
     const wave = [task, queued]
-    const args = { ...plan.args, tasks: wave, models: { standard: 'model-a', hard: 'openai/hard' }, checkTimeoutSeconds: 0.1 }
+    const args = { ...plan.args, tasks: wave, models: { standard: 'openai/routine', hard: 'openai/hard' }, checkTimeoutSeconds: 0.1 }
     const { dependencies, gate } = dependenciesFor([])
     const semaphore = createSlotSemaphore(0, async () => true)
     const fallback = setTimeout(() => semaphore.setLimit(1), 1400)
     t.after(() => clearTimeout(fallback))
     let created = false
     const api: ChildSessionApi = { session: {
-      create: async () => { created = true; throw new Error('Queued child unexpectedly admitted') },
-      prompt: async () => undefined, wait: async () => undefined, context: async () => [], interrupt: async () => undefined,
+      create: async ({ model }) => {
+        if (model.id === 'routine') return { id: 'active-child' }
+        created = true
+        throw new Error('Queued child unexpectedly admitted')
+      },
+      prompt: async () => undefined, wait: async () => undefined, interrupt: async () => undefined,
+      context: async () => [{ type: 'assistant', content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(DONE.value)}\n\`\`\`` }] }],
     } }
-    const hard = createChildSessionRunner({ semaphore, api, hardModel: 'openai/hard', timeoutSeconds: 5 })
-    const runChild = async (spec: ChildRunSpec): Promise<ChildRunResult> => {
-      if (spec.slotKey === 'unsafe:implement:0') return DONE
-      return spec.model === 'openai/hard' && spec.slotKey.startsWith('queued:') ? hard.run(spec) : childFailure('unexpected phase')
-    }
-    const result = await runWave({ ...plan, args, wave }, { ...dependencies, runChild })
+    const runner = createChildSessionRunner({ semaphore, api, hardModel: 'openai/hard', timeoutSeconds: 5 })
+    const result = await runWave({ ...plan, args, wave }, { ...dependencies, runChild: runner.run })
 
     assert.equal(created, false, 'The pending hard child started after unconfirmed cleanup')
     assert.equal(result.tasks.queued.reason, 'admission-closed')
@@ -630,6 +632,65 @@ describe('runWave task checks', () => {
     assert.equal(result.tasks.unsafe.checks?.[0].commands[0].reason, 'shell-cleanup-unconfirmed')
     assert.equal(result.gate, null)
     assert.equal(gate.inputs.length, 0)
+    assert.deepEqual(result.timings?.phases.map(({ startMs, durationMs, ...phase }) => phase), [
+      { phase: 'child', taskID: 'unsafe', childPhase: 'implement', round: 0, outcome: 'success' },
+      { phase: 'hard-admission', taskID: 'queued', childPhase: 'implement', round: 0, outcome: 'cancelled' },
+      { phase: 'task-checks', taskID: 'unsafe', round: 0, outcome: 'shell-cleanup-unconfirmed' },
+      { phase: 'check-attempt', taskID: 'unsafe', round: 0, commandIndex: 0, attempt: 1, outcome: 'shell-cleanup-unconfirmed' },
+    ])
+  })
+
+  it('records a partially executed peer check batch as cancelled after unsafe cleanup', async (t): Promise<void> => {
+    const directory = mkdtempSync(join(tmpdir(), 'wave-check-admission-'))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const plan = buildPlan(['peer', 'unsafe'])
+    const peerCheck = 'while [ ! -f release-peer ]; do sleep 0.01; done'
+    const unsafeCheck = 'sleep 2 & echo inherited'
+    const wave = [
+      { ...plan.wave[0], checks: [peerCheck, 'touch skipped-peer'] },
+      { ...plan.wave[1], checks: [unsafeCheck, 'touch skipped-unsafe'] },
+    ]
+    const { dependencies, runner, gate } = dependenciesFor([DONE, DONE])
+    const peerStarted = Promise.withResolvers<void>()
+    const runChecks = async (input: ChecksInput): Promise<readonly GateCommandResult[]> => {
+      if (input.commands[0] === peerCheck) {
+        return runChecksInShell({
+          ...input,
+          startAttemptTiming: (position) => {
+            peerStarted.resolve()
+            return input.startAttemptTiming!(position)
+          },
+        })
+      }
+      await peerStarted.promise
+      try {
+        return await runChecksInShell({ ...input, timeoutSeconds: 0.1 })
+      } finally {
+        writeFileSync(join(directory, 'release-peer'), '')
+      }
+    }
+
+    const result = await runWave({ ...plan, wave, args: { ...plan.args, tasks: wave, checkTimeoutSeconds: 5 } }, {
+      ...dependencies, directory, runChecks,
+    })
+
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+    assert.deepEqual(runner.specs.map(({ slotKey }) => slotKey), ['peer:implement:0', 'unsafe:implement:0'])
+    assert.equal(gate.inputs.length, 0)
+    assert.deepEqual(result.tasks.peer.checks?.[0]?.commands, [{ command: peerCheck, exitCode: 0, outputTail: '' }])
+    assert.equal(result.tasks.unsafe.checks?.[0]?.commands[0]?.reason, 'shell-cleanup-unconfirmed')
+    assert.equal(existsSync(join(directory, 'skipped-peer')) || existsSync(join(directory, 'skipped-unsafe')), false)
+    assert.deepEqual(result.timings.phases.flatMap((span) => {
+      if (span.phase === 'task-checks') return [`${span.taskID}:batch:${span.outcome}`]
+      if (span.phase === 'check-attempt') return [`${span.taskID}:${span.commandIndex}:${span.attempt}:${span.outcome}`]
+      return []
+    }), [
+      'peer:batch:cancelled',
+      'peer:0:1:success',
+      'unsafe:batch:shell-cleanup-unconfirmed',
+      'unsafe:0:1:shell-cleanup-unconfirmed',
+    ])
   })
 
   it('rechecks admission after recording a pending reviewer start', async () => {
@@ -671,8 +732,9 @@ describe('runWave task checks', () => {
     const { dependencies, runner } = dependenciesFor([DONE, PASS])
     const result = await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
     assert.equal(result.tasks.T1.state, 'verified')
-    const { admission, ...input } = checks.inputs[0]
+    const { admission, startAttemptTiming, ...input } = checks.inputs[0]
     assert.equal(admission?.signal.aborted, false)
+    assert.equal(typeof startAttemptTiming, 'function')
     assert.deepEqual(input, { directory: dependencies.directory, commands: ['node --test tests/T1.test.mjs'], timeoutSeconds: 600 })
     assert.deepEqual(runner.specs.map(({ agent }) => agent), ['implementer', 'code-reviewer'])
     assert.deepEqual(result.tasks.T1.checks, [{ passed: true, commands: checkResults(0) }])

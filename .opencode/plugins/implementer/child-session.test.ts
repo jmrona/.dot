@@ -151,6 +151,44 @@ test('run holds a semaphore slot while a hard model child runs', async () => {
   assert.equal(started, false)
 })
 
+test('child timing isolates queued admission with liveness from session execution', async (t) => {
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const liveness = Promise.withResolvers<boolean>()
+  const creation = Promise.withResolvers<{ id: string }>()
+  const reportReady = Promise.withResolvers<void>()
+  const fake = createFakeApi({ createReply: creation.promise, waitReply: reportReady.promise })
+  const semaphore = createSlotSemaphore(1, (id): Promise<boolean> =>
+    id === 'holder' ? Promise.resolve(true) : liveness.promise,
+  )
+  await semaphore.acquire('holder', 'holder-call')
+  const runner = createChildSessionRunner({ api: fake.api, semaphore, hardModel: HARD_MODEL, timeoutSeconds: 5 })
+  const spans: unknown[] = []
+  const startTiming = (phase: string): ((outcome: string) => void) => {
+    const start = performance.now()
+    return (outcome): void => { spans.push({ phase, start, durationMs: performance.now() - start, outcome }) }
+  }
+  const running = runner.run({ ...specFor({ model: HARD_MODEL }), startTiming })
+
+  now = 10
+  semaphore.release()
+  now = 25
+  liveness.resolve(true)
+  await immediateCheckpoint()
+  assert.deepEqual(methodsOf(fake.calls), ['create'])
+  now = 30
+  creation.resolve({ id: CHILD_ID })
+  await immediateCheckpoint()
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'])
+  now = 42
+  reportReady.resolve()
+  assert.equal((await running).ok, true)
+  assert.deepEqual(spans, [
+    { phase: 'hard-admission', start: 0, durationMs: 25, outcome: 'success' },
+    { phase: 'child', start: 25, durationMs: 17, outcome: 'success' },
+  ])
+})
+
 test('run returns cancelled without creating a child or releasing a slot when aborted while queued', async (context) => {
   const { api, calls } = createFakeApi()
   const semaphore = createSlotSemaphore(1, async () => true)
@@ -232,6 +270,46 @@ test('run interrupts the child and returns cancelled when the signal fires', asy
   assert.deepEqual(result, { ok: false, reason: 'cancelled', sessionID: CHILD_ID })
   assert.equal(methodsOf(fake.calls).at(-1), 'interrupt')
 })
+
+for (const trigger of ['timeout', 'cancelled'] as const) {
+  test(`child timing retains the ${trigger} trigger when interrupt rejects`, { timeout: 2000 }, async (t): Promise<void> => {
+    const controller = new AbortController()
+    const promptReply = Promise.withResolvers<void>()
+    const fake = createFakeApi(trigger === 'timeout' ? { waitNeverResolves: true } : { promptReply: promptReply.promise })
+    const interruptStarted = Promise.withResolvers<{ sessionID: string }>()
+    const interruptReply = Promise.withResolvers<void>()
+    const interrupt = t.mock.method(fake.api.session, 'interrupt', (input: { sessionID: string }): Promise<void> => {
+      interruptStarted.resolve(input)
+      return interruptReply.promise
+    })
+    const { runner, semaphore } = createRunner(fake, HARD_MODEL, 0)
+    const childOutcomes: string[] = []
+    const running = runner.run(specFor({
+      model: HARD_MODEL, signal: controller.signal,
+      startTiming: (phase) => (outcome): void => {
+        if (phase === 'child') childOutcomes.push(outcome)
+      },
+    }))
+    if (trigger === 'cancelled') {
+      await immediateCheckpoint()
+      assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt'])
+      controller.abort()
+    }
+    assert.deepEqual(await interruptStarted.promise, { sessionID: CHILD_ID })
+    const nextSlot = semaphore.acquire('next', 'next-call')
+    assert.equal(await Promise.race([nextSlot, immediateCheckpoint()]), undefined)
+    assert.deepEqual(childOutcomes, [])
+
+    interruptReply.reject(new Error('interrupt connection lost'))
+    const result = await running
+
+    assert.deepEqual(result, { ok: false, reason: 'session-error: interrupt connection lost', sessionID: CHILD_ID })
+    assert.equal(interrupt.mock.callCount(), 1)
+    assert.equal(await Promise.race([nextSlot, immediateCheckpoint()]), true)
+    semaphore.release()
+    assert.deepEqual(childOutcomes, [trigger])
+  })
+}
 
 test('reports the created child session ID before prompting it', async () => {
   const fake = createFakeApi()

@@ -426,6 +426,33 @@ test('retries a TERM-resistant proof only after its original process is killed',
   assert.deepEqual(result.commands, [{ command, exitCode: 0, outputTail: 'retried' }])
 })
 
+test('Gate timing records a timed-out attempt separately from its successful retry', async (t) => {
+  const marker = scratchPath('started')
+  const proof = `if test -s ${marker}; then printf retried; else ${recordPid(marker)}; exec sleep 4; fi`
+  const expire = controlFirstProofDeadline(t, 5000)
+  const spans: { identity: unknown; outcome?: string }[] = []
+  const startTiming = (identity: unknown): ((outcome: string) => void) => {
+    const span: (typeof spans)[number] = { identity }
+    spans.push(span)
+    return (outcome): void => { span.outcome = outcome }
+  }
+  const running = runGate({ ...stagedInput([[proof], ['true']]), startTiming })
+  const firstStarted = await waitForMarker('started')
+  if (firstStarted) expire()
+  const result = await running
+
+  assert.ok(firstStarted)
+  assert.equal(result.passed, true)
+  assert.equal(result.commands[0]?.outputTail, 'retried')
+  assert.deepEqual(spans, [
+    { identity: { phase: 'gate-shell' }, outcome: 'success' },
+    { identity: { phase: 'gate-attempt', stageIndex: 0, commandIndex: 0, attempt: 1 }, outcome: 'timeout' },
+    { identity: { phase: 'gate-attempt', stageIndex: 0, commandIndex: 0, attempt: 2 }, outcome: 'success' },
+    { identity: { phase: 'gate-attempt', stageIndex: 1, commandIndex: 0, attempt: 1 }, outcome: 'success' },
+    { identity: { phase: 'gate-git', mode: 'ordinary' }, outcome: 'success' },
+  ])
+})
+
 test('cancels an active TERM-resistant task check without retrying it', async () => {
   const pid = scratchPath('pid')
   const command = `if test -s ${pid}; then touch ${scratchPath('retried')}; else ${termResistantCommand()}; fi`
@@ -626,7 +653,12 @@ test('retains status when a stalled HEAD read exceeds the unsafe Gate diagnostic
   const command = `sleep 4 & ${recordPid(scratchPath('leader'))}; echo inherited`
 
   const controller = new AbortController()
-  const running = runGate({ ...input({ proofCommands: [command] }), signal: controller.signal })
+  const diagnosticOutcomes: string[] = []
+  const startTiming = (identity: { phase: string; mode?: string }): ((outcome: string) => void) =>
+    (outcome): void => {
+      if (identity.phase === 'gate-git' && identity.mode === 'diagnostic') diagnosticOutcomes.push(outcome)
+    }
+  const running = runGate({ ...input({ proofCommands: [command] }), signal: controller.signal, startTiming })
   const leaderExited = await waitForCondition(() => leaderHasExited('leader'))
   controller.abort()
   const statusCompleted = await Promise.race([
@@ -648,6 +680,7 @@ test('retains status when a stalled HEAD read exceeds the unsafe Gate diagnostic
   assert.deepEqual(result.changedPaths, ['status-marker.txt'])
   assert.equal(result.gitErrors?.status, undefined)
   assert.equal(result.commands[0]?.reason, 'shell-cleanup-unconfirmed')
+  assert.deepEqual(diagnosticOutcomes, ['timeout'])
 })
 
 test('keeps the unsafe proof result when neither diagnostic Git read succeeds', async () => {

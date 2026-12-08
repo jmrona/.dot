@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,12 +18,14 @@ import implementerPlugin, {
   registerImplementWave,
   type ImplementWaveContext,
   type ImplementWaveDependencies,
+  type ImplementWaveOutput,
   type ImplementerApi,
   type SchemaModule,
   type ToolDefinition,
 } from './index.ts'
 import { runGate, type GateInput, type GateResult } from './gate.ts'
 import type { WaveProgress } from './progress.ts'
+import type { WaveTimings } from './wave-timings.ts'
 import { createSlotSemaphore } from '../rate-guard/semaphore.ts'
 
 interface RecordedCall {
@@ -35,6 +37,7 @@ interface FakeApiOptions {
   readonly failures?: Readonly<Record<string, string>>
   readonly replies?: readonly string[] | ((prompt: string) => string)
   readonly directory?: string | null
+  readonly wait?: (sessionID: string) => Promise<void>
 }
 
 const DONE_REPLY = fenced({ status: 'DONE', summary: 'ok', tddEvidence: 'red to green', concerns: [], environmentFailures: [] })
@@ -58,6 +61,7 @@ function validInput(overrides: Record<string, unknown> = {}): Record<string, unk
 }
 
 function createFakeApi(options: FakeApiOptions = {}) {
+  const wait = options.wait
   const calls: RecordedCall[] = []
   const tools: ToolDefinition[] = []
   const replies = typeof options.replies === 'function' ? [] : [...(options.replies ?? [])]
@@ -88,7 +92,7 @@ function createFakeApi(options: FakeApiOptions = {}) {
         if (typeof options.replies === 'function') childReplies.set(input.sessionID, options.replies(input.text))
         return record('session.prompt', input)
       },
-      wait: (input) => record('session.wait', input),
+      wait: (input) => wait ? record('session.wait', input).then(() => wait(input.sessionID)) : record('session.wait', input),
       context: async ({ sessionID }) => [
         { type: 'assistant', content: [{ type: 'text', text: childReplies.get(sessionID) }] },
       ],
@@ -233,69 +237,210 @@ test('blocks the task whose combined evidence exceeds 64 MiB without taking a sl
   assert.equal(calls.filter((call) => call.method === 'session.create').length, 3)
 })
 
-function delayGit(t: TestContext, matches: readonly string[], milliseconds: number): { started: string; finished: string } {
+interface GitCollectionBoundary {
+  readonly indexStarted: string
+  readonly releaseIndex: string
+  readonly patchOutput: string
+  readonly patchPid: string
+  readonly patchTrace: string
+}
+
+const GIT_FIXTURE_TIMEOUT_MS = 10_000
+
+function quoteGitFixtureArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+function gitCollectionLauncher(git: string, boundary: GitCollectionBoundary): string {
+  const quote = quoteGitFixtureArgument
+  return `#!/bin/sh
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+case " $* " in
+  *" ls-files --cached "*" -- src/T1.ts ")
+    : > ${quote(boundary.indexStarted)}
+    attempts=0
+    until [ -f ${quote(boundary.releaseIndex)} ]; do
+      [ "$attempts" -lt 1000 ] || exit 9
+      attempts=$((attempts + 1))
+      sleep 0.01
+    done ;;
+  *" diff "*" --cached "*" -- src/T1.ts ")
+    printf '%s\\n' "$$" > ${quote(boundary.patchPid)}
+    export GIT_TRACE2_EVENT=${quote(boundary.patchTrace)}
+    for argument do
+      shift
+      if [ "$argument" = --cached ]; then set -- "$@" ${quote(`--output=${boundary.patchOutput}`)}; fi
+      set -- "$@" "$argument"
+    done ;;
+esac
+exec ${quote(git)} "$@"
+`
+}
+
+function holdGitCollection(t: TestContext): GitCollectionBoundary {
   const directory = mkdtempSync(join(tmpdir(), 'review-git-boundary-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const git = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', cwd: directory }).trim()
-  const started = join(directory, 'started')
-  const finished = join(directory, 'finished')
-  const launcher = join(directory, 'git')
-  writeFileSync(launcher, `#!${process.execPath}
-const fs = require('node:fs')
-const { spawnSync } = require('node:child_process')
-const args = process.argv.slice(2)
-const delay = args.includes('src/T1.ts') && ${JSON.stringify(matches)}.some((flag) => args.includes(flag))
-function run() {
-  if (delay) fs.appendFileSync(${JSON.stringify(finished)}, 'finished\\n')
-  const result = spawnSync(${JSON.stringify(git)}, args, { stdio: 'inherit' })
-  process.exit(result.status ?? 2)
-}
-if (delay) {
-  fs.appendFileSync(${JSON.stringify(started)}, 'started\\n')
-  setTimeout(run, ${milliseconds})
-} else {
-  run()
-}
-`, { mode: 0o700 })
+  const boundary = {
+    indexStarted: join(directory, 'index-started'),
+    releaseIndex: join(directory, 'release-index'),
+    patchOutput: join(directory, 'patch-output'),
+    patchPid: join(directory, 'patch-pid'),
+    patchTrace: join(directory, 'patch-trace'),
+  }
+  execFileSync('mkfifo', [boundary.patchOutput])
+  writeFileSync(join(directory, 'git'), gitCollectionLauncher(git, boundary), { mode: 0o700 })
   const path = process.env.PATH
-  process.env.PATH = `${directory}:${path}`
-  t.after(() => { process.env.PATH = path })
-  return { started, finished }
+  process.env.PATH = [directory, path].filter(Boolean).join(':')
+  t.after(() => {
+    if (path === undefined) delete process.env.PATH
+    else process.env.PATH = path
+  })
+  return boundary
+}
+
+async function waitForGitBoundary(condition: () => boolean, message: string): Promise<void> {
+  for (let attempt = 0; attempt < GIT_FIXTURE_TIMEOUT_MS / 10; attempt += 1) {
+    if (condition()) return
+    await sleep(10)
+  }
+  assert.fail(message)
+}
+
+async function waitForGitPatch(boundary: GitCollectionBoundary): Promise<number> {
+  await waitForGitBoundary(() =>
+    existsSync(boundary.patchTrace) && readFileSync(boundary.patchTrace, 'utf8').includes('"event":"start"'),
+  'The real Git diff must begin collecting before it is interrupted')
+  const pid = gitPatchPid(boundary)
+  assert.ok(pid !== undefined, 'The real Git diff must report its process ID')
+  assert.doesNotThrow(() => process.kill(pid, 0), 'The real Git diff must remain in flight')
+  return pid
+}
+
+function gitPatchPid(boundary: GitCollectionBoundary): number | undefined {
+  if (!existsSync(boundary.patchPid)) return undefined
+  const pid = Number(readFileSync(boundary.patchPid, 'utf8'))
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
+}
+
+function gitPatchHasExited(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
+
+async function expectGitPatchInterrupted(boundary: GitCollectionBoundary, pid: number): Promise<void> {
+  await waitForGitBoundary(() => gitPatchHasExited(pid), 'The interrupted Git diff must exit')
+  assert.doesNotMatch(readFileSync(boundary.patchTrace, 'utf8'), /"event":"exit"/)
+}
+
+async function waitForGitWave(running: Promise<ImplementWaveOutput>): Promise<ImplementWaveOutput> {
+  const watchdog = new AbortController()
+  const expired = sleep(GIT_FIXTURE_TIMEOUT_MS, undefined, { signal: watchdog.signal, ref: false })
+    .then((): never => assert.fail('The wave did not finish after Git collection was interrupted'))
+  try {
+    return await Promise.race([running, expired])
+  } finally {
+    watchdog.abort()
+  }
+}
+
+async function finishGitCollection(
+  boundary: GitCollectionBoundary, controller: AbortController, running: Promise<ImplementWaveOutput>,
+): Promise<void> {
+  const reader = openSync(boundary.patchOutput, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    writeFileSync(boundary.releaseIndex, '')
+    controller.abort()
+    await waitForGitWave(running)
+    const pid = gitPatchPid(boundary)
+    if (pid !== undefined) await waitForGitBoundary(() => gitPatchHasExited(pid), 'The Git fixture must exit during cleanup')
+  } finally {
+    closeSync(reader)
+  }
+}
+
+function controlCollectionClock(t: TestContext): (elapsedMs: number) => void {
+  let now = 0
+  const deadlines = new Map<NodeJS.Timeout, { due: number; expire: () => void }>()
+  const { setTimeout: schedule, clearTimeout: cancel } = globalThis
+  t.mock.method(performance, 'now', (): number => now)
+  t.mock.method(globalThis, 'setTimeout', (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]): NodeJS.Timeout => {
+    if (delay !== 1000) return schedule(callback, delay, ...args)
+    const timer = schedule((): void => {}, GIT_FIXTURE_TIMEOUT_MS).unref()
+    deadlines.set(timer, { due: now + delay, expire: (): void => callback(...args) })
+    return timer
+  })
+  t.mock.method(globalThis, 'clearTimeout', (timer: NodeJS.Timeout | number | string | undefined): void => {
+    if (typeof timer === 'object') deadlines.delete(timer)
+    cancel(timer)
+  })
+  return (elapsedMs: number): void => {
+    now = elapsedMs
+    for (const [timer, { due, expire }] of deadlines) {
+      if (due > now) continue
+      clearTimeout(timer)
+      expire()
+    }
+  }
 }
 
 test('blocks only the task that exceeds the total collection deadline', async (t) => {
   const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
-  delayGit(t, ['--cached'], 650)
+  const boundary = holdGitCollection(t)
+  const advanceClock = controlCollectionClock(t)
+  const controller = new AbortController()
   const { dependencies, calls } = createDependencies({ directory, replies: [DONE_REPLY, DONE_REPLY, PASS_REPLY, PASS_REPLY] })
   const slotCalls = semaphoreCalls(dependencies)
+  const input = twoTaskInput(baseSha, { childTimeoutSeconds: 1 })
+  const running = executeImplementWave(dependencies, input, { ...rootContext(), signal: controller.signal })
 
-  const output = await executeImplementWave(dependencies, twoTaskInput(baseSha, { childTimeoutSeconds: 1 }), rootContext())
-  const { tasks } = JSON.parse(output.output)
+  try {
+    await waitForGitBoundary(() => existsSync(boundary.indexStarted), 'T1 must begin collecting index evidence')
+    await waitForGitBoundary(() => slotCalls.includes('T2:review:0'), 'T2 must collect evidence before T1 exceeds its deadline')
+    advanceClock(600)
+    writeFileSync(boundary.releaseIndex, '')
+    const pid = await waitForGitPatch(boundary)
+    advanceClock(1000)
+    const { tasks, timings } = JSON.parse((await waitForGitWave(running)).output)
 
-  assert.equal(tasks.T1.state, 'blocked')
-  assert.match(tasks.T1.reason, /Review evidence.*timed out.*1 second/i)
-  assert.equal(tasks.T2.state, 'verified')
-  assert.deepEqual(slotCalls, ['T2:review:0'])
-  assert.equal(calls.filter((call) => call.method === 'session.create').length, 3)
+    assert.equal(tasks.T1.state, 'blocked')
+    assert.match(tasks.T1.reason, /Review evidence.*timed out.*1 second/i)
+    assert.equal(tasks.T2.state, 'verified')
+    assert.deepEqual(slotCalls, ['T2:review:0'])
+    assert.equal(calls.filter((call) => call.method === 'session.create').length, 3)
+    const phases: WaveTimings['phases'] = timings.phases
+    assert.equal(phases.find((span) => span.phase === 'review-evidence' && span.taskID === 'T1')?.outcome, 'timeout')
+    await expectGitPatchInterrupted(boundary, pid)
+  } finally {
+    await finishGitCollection(boundary, controller, running)
+  }
 })
 
 test('interrupts active Git collection on cancellation without queuing a review', async (t) => {
   const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
-  const marker = delayGit(t, ['--cached'], 750)
+  const boundary = holdGitCollection(t)
+  writeFileSync(boundary.releaseIndex, '')
   const controller = new AbortController()
   const { dependencies } = createDependencies({ directory, replies: [DONE_REPLY] })
   const slotCalls = semaphoreCalls(dependencies)
   const running = executeImplementWave(dependencies, validInput({ baseSha }), { ...rootContext(), signal: controller.signal })
-  for (let attempt = 0; !existsSync(marker.started) && attempt < 100; attempt += 1) await sleep(10)
-  assert.ok(existsSync(marker.started), 'Git must begin collecting before cancellation')
 
-  controller.abort()
-  const result = JSON.parse((await running).output)
+  try {
+    const pid = await waitForGitPatch(boundary)
+    controller.abort()
+    const result = JSON.parse((await waitForGitWave(running)).output)
 
-  assert.equal(result.status, 'aborted')
-  assert.equal(result.reason, 'cancelled')
-  assert.equal(existsSync(marker.finished), false)
-  assert.deepEqual(slotCalls, [])
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.reason, 'cancelled')
+    await expectGitPatchInterrupted(boundary, pid)
+    assert.deepEqual(slotCalls, [])
+  } finally {
+    await finishGitCollection(boundary, controller, running)
+  }
 })
 
 test('cancels a reviewer waiting for a hard slot without dispatching it', async () => {
@@ -480,7 +625,7 @@ test('the registered implement_wave tool delegates to executeImplementWave', asy
   assert.equal(output.metadata.status, 'invalid-args')
 })
 
-async function registeredToolFor(t: TestContext, replies: FakeApiOptions['replies'] = [DONE_REPLY, PASS_REPLY]): Promise<{
+async function registeredToolFor(t: TestContext, replies: FakeApiOptions['replies'] = [DONE_REPLY, PASS_REPLY], wait?: FakeApiOptions['wait']): Promise<{
   tool: ToolDefinition
   directory: string
   baseSha: string
@@ -488,7 +633,7 @@ async function registeredToolFor(t: TestContext, replies: FakeApiOptions['replie
   calls: readonly RecordedCall[]
 }> {
   const { directory, baseSha, git } = gitFixture((cleanup) => t.after(cleanup))
-  const { api, tools, calls } = createFakeApi({ directory, replies })
+  const { api, tools, calls } = createFakeApi({ directory, replies, ...(wait === undefined ? {} : { wait }) })
   await registerImplementWave({
     api,
     semaphore: createSlotSemaphore(2, async () => true),
@@ -512,6 +657,121 @@ function inputWithoutProof(overrides: Record<string, unknown>): Record<string, u
 
 function waitForProofMarker(pattern: string, file: string = 'src/T1.ts'): string {
   return `(attempts=0; until grep -qs '${pattern}' '${file}'; do [ "$attempts" -lt 100 ] || exit 9; attempts=$((attempts + 1)); sleep 0.02; done)`
+}
+
+test('registered wave timing uses wall elapsed time when children overlap', { timeout: 5000 }, async (t) => {
+  let now = 100
+  t.mock.method(performance, 'now', (): number => now)
+  const bothWaiting = Promise.withResolvers<void>()
+  const firstReleased = Promise.withResolvers<void>()
+  const secondReleased = Promise.withResolvers<void>()
+  const firstReviewWaiting = Promise.withResolvers<void>()
+  let waiting = 0
+  const wait = (id: string): Promise<void> => {
+    if (id === 'child-3') firstReviewWaiting.resolve()
+    if (id !== 'child-1' && id !== 'child-2') return Promise.resolve()
+    waiting += 1
+    if (waiting === 2) bothWaiting.resolve()
+    return id === 'child-1' ? firstReleased.promise : secondReleased.promise
+  }
+  t.after(() => { firstReleased.resolve(); secondReleased.resolve() })
+  const { tool, baseSha } = await registeredToolFor(
+    t, (prompt) => prompt.includes('## Task under review') ? PASS_REPLY : DONE_REPLY, wait,
+  )
+  const input = twoTaskInput(baseSha, { proofCommands: [] })
+  const [first, second] = input.tasks as object[]
+  const check = 'printf private-check-output'
+  const decoded = decodeRegisteredInput(tool, { ...input, tasks: [{ ...first, checks: [check] }, second] })
+  const execution = tool.execute(decoded, rootContext())
+  await bothWaiting.promise
+  now = 120
+  firstReleased.resolve()
+  await firstReviewWaiting.promise
+  now = 135
+  secondReleased.resolve()
+  const output = await execution
+  const result = JSON.parse(output.output)
+  const timings: WaveTimings = result.timings
+
+  assert.equal(output.metadata.status, 'completed')
+  assert.equal(output.content, output.output)
+  assert.equal(timings.totalMs, 35)
+  const implementations = timings.phases.flatMap((span) =>
+    span.phase === 'child' && span.childPhase === 'implement' ? [span.durationMs] : [],
+  )
+  assert.deepEqual(implementations.toSorted((first, second) => first - second), [20, 35])
+  assert.deepEqual(timings.phases.flatMap((span) => span.phase === 'review-evidence' ? [`${span.taskID}:${span.round}:${span.outcome}`] : []), [
+    'T1:0:success', 'T2:0:success',
+  ])
+  assert.equal(result.tasks.T1.checks[0].commands[0].outputTail, 'private-check-output')
+  assert.doesNotMatch(JSON.stringify(timings), /private-check-output/)
+})
+
+test('registered child timing marks rejected implementation reports as failures', async (t): Promise<void> => {
+  const report = { summary: 'cannot proceed', tddEvidence: [], concerns: [], environmentFailures: [] }
+  const { tool, baseSha } = await registeredToolFor(t, (prompt): string => {
+    if (prompt.includes('## Task under review')) return fenced({ verdict: 'FAIL', findings: ['correct this'] })
+    if (prompt.includes('\nId: T1\n')) return fenced({ ...report, status: 'NEEDS_CONTEXT' })
+    if (prompt.includes('## Correction round')) return fenced({ ...report, status: 'BLOCKED' })
+    return DONE_REPLY
+  })
+  const input = decodeRegisteredInput(tool, twoTaskInput(baseSha, { proofCommands: [] }))
+  const result = JSON.parse((await tool.execute(input, rootContext())).output)
+  const timings: WaveTimings = result.timings
+
+  assert.equal(result.tasks.T1.reason, 'implementer returned NEEDS_CONTEXT')
+  assert.equal(result.tasks.T2.reason, 'implementer returned BLOCKED')
+  assert.deepEqual(timings.phases.flatMap((span) => span.phase === 'child' && span.childPhase !== 'review'
+    ? [`${span.taskID}:${span.round}:${span.childPhase}:${span.outcome}`]
+    : []).sort(), ['T1:0:implement:failure', 'T2:0:implement:success', 'T2:1:correct:failure'])
+})
+
+test('registered review timing distinguishes a rejected verdict from failed transport', async (t) => {
+  const rejected = fenced({ verdict: 'FAIL', findings: ['correct this'] })
+  const { tool, baseSha } = await registeredToolFor(
+    t, (prompt) => prompt.includes('## Task under review') ? rejected : DONE_REPLY,
+    (id) => id === 'child-4' ? Promise.reject(new Error('review connection lost')) : Promise.resolve(),
+  )
+  const output = await tool.execute(decodeRegisteredInput(tool, validInput({ baseSha, proofCommands: [] })), rootContext())
+  const result = JSON.parse(output.output)
+  const timings: WaveTimings = result.timings
+  const reviews = timings.phases.filter((span) => span.phase === 'child' && span.childPhase === 'review')
+
+  assert.equal(result.tasks.T1.state, 'blocked')
+  assert.equal(result.tasks.T1.reason, 'session-error: review connection lost')
+  assert.deepEqual(result.tasks.T1.reviews, [{ verdict: 'FAIL', findings: ['correct this'] }])
+  assert.deepEqual(reviews.map(({ startMs, durationMs, ...identity }) => identity), [
+    { taskID: 'T1', round: 0, phase: 'child', childPhase: 'review', outcome: 'failure', failureKind: 'review-verdict' },
+    { taskID: 'T1', round: 1, phase: 'child', childPhase: 'review', outcome: 'failure' },
+  ])
+})
+
+for (const { label, reply, expectedVerdict } of [
+  { label: 'an invalid report', reply: fenced({ verdict: 'PASS' }), expectedVerdict: { verdict: 'FAIL', findings: ['The reviewer returned no valid verdict.'] } },
+  { label: 'an unknown verdict', reply: fenced({ verdict: 'UNKNOWN', findings: ['correct this'] }), expectedVerdict: { verdict: 'UNKNOWN', findings: ['correct this'] } },
+]) {
+  test(`registered review timing marks ${label} as a rejected verdict`, async (t): Promise<void> => {
+    let reviewCount = 0
+    const { tool, baseSha } = await registeredToolFor(t, (prompt): string => {
+      if (!prompt.includes('## Task under review')) return DONE_REPLY
+      return reviewCount++ === 0 ? reply : PASS_REPLY
+    })
+    const output = await tool.execute(decodeRegisteredInput(tool, validInput({ baseSha, proofCommands: [] })), rootContext())
+    const result = JSON.parse(output.output)
+    const timings: WaveTimings = result.timings
+
+    assert.equal(result.tasks.T1.state, 'verified')
+    assert.equal(result.tasks.T1.rounds, 1)
+    assert.deepEqual(result.tasks.T1.reviews, [expectedVerdict, { verdict: 'PASS', findings: [] }])
+    assert.deepEqual(timings.phases.flatMap((span) =>
+      span.phase === 'child' && span.childPhase === 'review'
+        ? [{ round: span.round, outcome: span.outcome, failureKind: span.failureKind }]
+        : [],
+    ), [
+      { round: 0, outcome: 'failure', failureKind: 'review-verdict' },
+      { round: 1, outcome: 'success', failureKind: undefined },
+    ])
+  })
 }
 
 test('the registered implement_wave tool marks only overly deep latest TDD evidence as omitted', async (t) => {
@@ -761,6 +1021,19 @@ test('the registered implement_wave tool continues legacy serial proofs after a 
   ])
   const proofMarkers = await readFile(join(directory, 'src/T1.ts'), 'utf8')
   assert.match(proofMarkers, /^first leaving\nnext started$/m, 'The next proof started before the first reached its exit')
+  const timings: WaveTimings = result.timings
+  const gateTimings = timings.phases.filter(({ phase }) => phase.startsWith('gate-'))
+  assert.deepEqual(gateTimings.map(({ startMs, durationMs, ...identity }) => identity), [
+    { phase: 'gate-shell', outcome: 'failure' },
+    { phase: 'gate-attempt', commandIndex: 0, attempt: 1, outcome: 'failure' },
+    { phase: 'gate-attempt', commandIndex: 1, attempt: 1, outcome: 'success' },
+    { phase: 'gate-attempt', commandIndex: 2, attempt: 1, outcome: 'success' },
+    { phase: 'gate-git', mode: 'ordinary', outcome: 'success' },
+  ])
+  for (const span of gateTimings) {
+    assert.ok(span.startMs >= 0 && span.durationMs >= 0 && span.startMs + span.durationMs <= timings.totalMs)
+  }
+  assert.doesNotMatch(JSON.stringify(timings), /printf|continued|next checked/)
 })
 
 test('the default export is the implementer plugin', () => {

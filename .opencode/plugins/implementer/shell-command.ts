@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { addAbortListener } from 'node:events'
 
+import type { FinishTiming, TimingOutcome } from './wave-timings.ts'
+
 const TERM_GRACE_MS = 250
 const CONFIRMATION_GRACE_MS = 500
 const GROUP_PROBE_INTERVAL_MS = 25
@@ -20,6 +22,11 @@ export interface ShellCommandResult {
 }
 
 type CleanupTrigger = 'environment-timeout' | 'cancelled'
+
+export function shellOutcome({ exitCode, reason }: Pick<ShellCommandResult, 'exitCode' | 'reason'>): TimingOutcome {
+  if (reason === 'environment-timeout') return 'timeout'
+  return reason ?? (exitCode === 0 ? 'success' : 'failure')
+}
 
 export function isShellAdmissionOpen(lifecycle: ShellLifecycle): boolean {
   return !lifecycle.admission?.signal.aborted && !lifecycle.signal?.aborted
@@ -174,6 +181,16 @@ class ShellAttempt {
   }
 }
 
-export function runShellCommand(command: string, directory: string, timeoutSeconds: number, lifecycle: ShellLifecycle): Promise<ShellCommandResult> {
-  return new Promise((resolve) => { new ShellAttempt(command, directory, timeoutSeconds, lifecycle, resolve) })
+export function runShellCommand(command: string, directory: string, timeoutSeconds: number, lifecycle: ShellLifecycle, finish?: FinishTiming): Promise<ShellCommandResult> {
+  return new Promise<ShellCommandResult>((resolve, reject) => {
+    try {
+      new ShellAttempt(command, directory, timeoutSeconds, lifecycle, (result): void => {
+        finish?.(shellOutcome(result))
+        resolve(result)
+      })
+    } catch (error) {
+      finish?.('failure')
+      reject(error)
+    }
+  })
 }
