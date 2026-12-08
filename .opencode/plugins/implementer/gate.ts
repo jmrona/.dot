@@ -18,7 +18,7 @@ export type GateInput = GateSettings & (
   | { readonly proofStages: readonly (readonly string[])[]; readonly proofCommands?: never }
 )
 
-export interface GateCommandResult { readonly command: string; readonly exitCode: number | null; readonly outputTail: string; readonly reason?: ShellCommandResult['reason'] }
+export interface GateCommandResult { readonly command: string; readonly exitCode: number | null; readonly outputTail: string; readonly reason?: ShellCommandResult['reason']; readonly waitedAfterExitMs?: number }
 interface OrdinaryGateResult { readonly reason?: never; readonly passed: boolean; readonly headMoved: boolean; readonly headSha: string; readonly commands: readonly GateCommandResult[]; readonly changedPaths: readonly string[]; readonly unattributed: readonly string[] }
 interface UnconfirmedGateResult {
   readonly reason: 'shell-cleanup-unconfirmed'
@@ -42,7 +42,8 @@ async function runProofCommand(command: string, directory: string, timeoutSecond
   if (run.reason === 'environment-timeout' && isShellAdmissionOpen(lifecycle)) {
     run = await runShellCommand(command, directory, timeoutSeconds, lifecycle, startAttempt?.(2))
   }
-  const result = { command, exitCode: run.exitCode, outputTail: run.output }
+  const waited = run.waitedAfterExitMs === undefined ? {} : { waitedAfterExitMs: run.waitedAfterExitMs }
+  const result = { command, exitCode: run.exitCode, outputTail: run.output, ...waited }
   return run.reason === undefined ? result : { ...result, reason: run.reason }
 }
 
