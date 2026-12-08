@@ -1,3 +1,5 @@
+import { addAbortListener } from 'node:events'
+
 import type { SlotSemaphore } from '../rate-guard/semaphore.ts'
 
 export interface ContextMessage {
@@ -27,6 +29,7 @@ export interface ChildRunSpec {
   readonly requiredFields: readonly string[]
   readonly slotKey: string
   readonly signal?: AbortSignal
+  readonly admissionSignal?: AbortSignal
   readonly onSessionCreated?: (sessionID: string) => void
 }
 
@@ -45,10 +48,21 @@ export interface ChildSessionDependencies {
   readonly timeoutSeconds: number
 }
 
-type WaitOutcome = 'finished' | 'timeout' | 'aborted'
+type PhaseOutcome = 'finished' | 'timeout' | 'aborted'
 
 const FENCED_JSON_BLOCK = /```json\s*\n([\s\S]*?)```/g
 const CANCELLED: ChildRunResult = { ok: false, reason: 'cancelled' }
+const ADMISSION_CLOSED: ChildRunResult = { ok: false, reason: 'admission-closed' }
+
+function admissionFailure({ signal, admissionSignal }: ChildRunSpec): ChildRunResult | undefined {
+  if (signal?.aborted) return CANCELLED
+  if (admissionSignal?.aborted) return ADMISSION_CLOSED
+  return undefined
+}
+
+function slotSignal({ signal, admissionSignal }: ChildRunSpec): AbortSignal | undefined {
+  return signal && admissionSignal ? AbortSignal.any([signal, admissionSignal]) : signal ?? admissionSignal
+}
 
 export function extractLastJsonBlock(text: string): unknown {
   const lastBlock = [...text.matchAll(FENCED_JSON_BLOCK)].at(-1)
@@ -97,28 +111,36 @@ function parseReport(
   return requiredFields.every((field) => field in report) ? report : undefined
 }
 
-function raceWait(
-  api: ChildSessionApi,
-  sessionID: string,
-  timeoutSeconds: number,
+function raceSessionPhase(
+  start: () => Promise<unknown>,
   signal?: AbortSignal,
-): Promise<WaitOutcome> {
+  timeoutSeconds?: number,
+): Promise<PhaseOutcome> {
+  if (signal?.aborted) return Promise.resolve('aborted')
   let timer: ReturnType<typeof setTimeout> | undefined
-  let onAbort: (() => void) | undefined
-  return new Promise<WaitOutcome>((resolve, reject) => {
-    timer = setTimeout(() => resolve('timeout'), timeoutSeconds * 1000)
-    onAbort = () => resolve('aborted')
-    signal?.addEventListener('abort', onAbort, { once: true })
-    api.session.wait({ sessionID }).then(() => resolve('finished'), reject)
+  let abortSubscription: ReturnType<typeof addAbortListener> | undefined
+  return new Promise<PhaseOutcome>((resolve, reject) => {
+    if (timeoutSeconds !== undefined) timer = setTimeout(() => resolve('timeout'), timeoutSeconds * 1000)
+    if (signal) abortSubscription = addAbortListener(signal, (): void => resolve('aborted'))
+    void start().then((): void => resolve('finished'), reject)
   }).finally(() => {
     clearTimeout(timer)
-    if (onAbort) signal?.removeEventListener('abort', onAbort)
+    abortSubscription?.[Symbol.dispose]()
   })
 }
 
 async function readReport(api: ChildSessionApi, sessionID: string, spec: ChildRunSpec): Promise<ChildRunResult> {
   const report = parseReport(await api.session.context({ sessionID }), spec.requiredFields)
   return report ? { ok: true, value: report, sessionID } : failure('invalid-report', sessionID)
+}
+
+async function interruptChild(
+  api: ChildSessionApi,
+  sessionID: string,
+  reason: 'child-timeout' | 'cancelled',
+): Promise<ChildRunResult> {
+  await api.session.interrupt({ sessionID })
+  return failure(reason, sessionID)
 }
 
 async function runChild(
@@ -129,13 +151,24 @@ async function runChild(
   const { api, timeoutSeconds } = dependencies
   let sessionID: string | undefined
   try {
-    sessionID = (await api.session.create({ parentID: spec.parentID, agent: spec.agent, model })).id
-    spec.onSessionCreated?.(sessionID)
-    await api.session.prompt({ sessionID, text: spec.text })
-    const outcome = await raceWait(api, sessionID, timeoutSeconds, spec.signal)
-    if (outcome === 'finished') return await readReport(api, sessionID, spec)
-    await api.session.interrupt({ sessionID })
-    return failure(outcome === 'timeout' ? 'child-timeout' : 'cancelled', sessionID)
+    const input = { parentID: spec.parentID, agent: spec.agent, model }
+    const blocked = admissionFailure(spec)
+    if (blocked) return blocked
+    sessionID = (await api.session.create(input)).id
+    try {
+      spec.onSessionCreated?.(sessionID)
+    } catch (error) {
+      if (!spec.signal?.aborted) throw error
+    }
+    const child = { sessionID }
+    const promptOutcome = await raceSessionPhase(
+      (): Promise<unknown> => api.session.prompt({ ...child, text: spec.text }),
+      spec.signal,
+    )
+    if (promptOutcome === 'aborted') return await interruptChild(api, sessionID, 'cancelled')
+    const waitOutcome = await raceSessionPhase((): Promise<unknown> => api.session.wait(child), spec.signal, timeoutSeconds)
+    if (waitOutcome === 'finished') return await readReport(api, sessionID, spec)
+    return await interruptChild(api, sessionID, waitOutcome === 'timeout' ? 'child-timeout' : 'cancelled')
   } catch (error) {
     return sessionError(error, sessionID)
   }
@@ -150,14 +183,16 @@ async function runWithSlot(dependencies: ChildSessionDependencies, spec: ChildRu
 export function createChildSessionRunner(dependencies: ChildSessionDependencies): ChildSessionRunner {
   const { semaphore, hardModel } = dependencies
   return {
-    async run(spec) {
-      if (spec.signal?.aborted) return CANCELLED
+    async run(spec: ChildRunSpec): Promise<ChildRunResult> {
+      const blockedBeforeRouting = admissionFailure(spec)
+      if (blockedBeforeRouting) return blockedBeforeRouting
       const needsSlot = spec.model === hardModel
-      if (needsSlot && !(await semaphore.acquire(spec.parentID, spec.slotKey, spec.signal))) {
-        return spec.signal?.aborted ? CANCELLED : failure('session-error: no hard slot')
+      if (needsSlot && !(await semaphore.acquire(spec.parentID, spec.slotKey, slotSignal(spec)))) {
+        return admissionFailure(spec) ?? failure('session-error: no hard slot')
       }
       try {
-        if (spec.signal?.aborted) return CANCELLED
+        const blocked = needsSlot ? admissionFailure(spec) : undefined
+        if (blocked) return blocked
         return await runWithSlot(dependencies, spec)
       } finally {
         if (needsSlot) semaphore.release()
