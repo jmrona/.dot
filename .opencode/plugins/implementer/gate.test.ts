@@ -750,3 +750,36 @@ test('runChecks runs every check when all of them pass', async () => {
   const results = await runChecks({ directory, commands: ['true', 'true'], timeoutSeconds: 5 })
   assert.deepEqual(results.map(({ exitCode }) => exitCode), [0, 0])
 })
+
+test('leaves out the wait after exit when the output closes with the command', async () => {
+  const result = await runGate(input({ proofCommands: ['echo quick'] }))
+  assert.equal(result.commands[0]?.waitedAfterExitMs, undefined)
+})
+
+test('gives proof commands a closed standard input', async () => {
+  const result = await runGate(input({ proofCommands: ['cat'], proofTimeoutSeconds: 2 }))
+  assert.equal(result.commands[0]?.exitCode, 0)
+  assert.equal(result.commands[0]?.reason, undefined)
+})
+
+test('reports how long the gate waited for output after a command exited', async () => {
+  const result = await runGate(input({ proofCommands: ['echo done; sleep 1.5 &'] }))
+  assert.equal(result.commands[0]?.exitCode, 0)
+  const waited = result.commands[0]?.waitedAfterExitMs ?? 0
+  assert.ok(waited >= 1000, `waitedAfterExitMs was ${waited}`)
+})
+
+test('writes each command, its output and its timing to the shell log', async () => {
+  const logDirectory = mkdtempSync(join(tmpdir(), 'gate-log-'))
+  try {
+    const logFile = join(logDirectory, 'nested', 'gate.log')
+    const { fileLog } = await import('./shell-command.ts')
+    await runGate(input({ proofCommands: ['echo hello-log'], log: fileLog(logFile) }))
+    const log = readFileSync(logFile, 'utf8')
+    assert.match(log, /START echo hello-log/)
+    assert.match(log, /^hello-log$/m)
+    assert.match(log, /END echo hello-log exit=0 reason=- duration=\d+ ms waitedAfterExit=\d+ ms/)
+  } finally {
+    rmSync(logDirectory, { recursive: true, force: true })
+  }
+})

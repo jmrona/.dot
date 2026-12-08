@@ -7,6 +7,7 @@ import { loadHardLimit } from '../rate-guard/config.ts'
 import { createSlotSemaphore, type SlotSemaphore } from '../rate-guard/semaphore.ts'
 import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
 import { runGate, type GateInput, type GateResult } from './gate.ts'
+import { fileLog } from './shell-command.ts'
 import { clearProgressFiles, createProgressRecorder, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
 import { DEFAULT_MAX_WAVE_SIZE, planWave, type WavePlan } from './wave-plan.ts'
 import { runWave, type PromptTemplates, type WaveResult } from './wave-runner.ts'
@@ -15,6 +16,7 @@ export const HARD_MODEL = 'openai/hard'
 export const DEFAULT_CHILD_TIMEOUT_SECONDS = 1800
 export const PROMPT_TEMPLATE_DIRECTORY = fileURLToPath(new URL('../../skills/subagent-driven-development/', import.meta.url))
 export const PROGRESS_DIRECTORY = fileURLToPath(new URL('./progress/', import.meta.url))
+export const GATE_LOG_FILE = join(PROGRESS_DIRECTORY, 'gate.log')
 
 const TEXT_BLOCK_OPENING = '```text\n'
 const BLOCK_INDENT = /^ {4}/
@@ -281,7 +283,7 @@ async function setup(api: ImplementerApi): Promise<void> {
   await clearProgressFiles(PROGRESS_DIRECTORY, console.warn)
   const { Schema } = await import('effect')
   await registerImplementWave(
-    { api, semaphore, prompts, runGate, progressDirectory: PROGRESS_DIRECTORY, maxWaveSize: limit },
+    { api, semaphore, prompts, runGate: (input: GateInput) => runGate({ ...input, log: fileLog(GATE_LOG_FILE) }), progressDirectory: PROGRESS_DIRECTORY, maxWaveSize: limit },
     buildImplementWaveSchemas(Schema as unknown as SchemaModule),
   )
 }

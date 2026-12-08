@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { addAbortListener } from 'node:events'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 import type { FinishTiming, TimingOutcome } from './wave-timings.ts'
 
@@ -8,17 +10,41 @@ const CONFIRMATION_GRACE_MS = 500
 const GROUP_PROBE_INTERVAL_MS = 25
 const MAX_TIMER_MS = 2 ** 31 - 1
 const OUTPUT_TAIL_BYTES = 64 * 1024
+const REPORTED_WAIT_AFTER_EXIT_MS = 1000
 export const OUTPUT_TAIL_LINES = 40
+
+export type ShellLog = (text: string) => void
 
 export interface ShellLifecycle {
   readonly signal?: AbortSignal
   readonly admission?: AbortController
+  readonly log?: ShellLog
+}
+
+export function fileLog(logFile: string): ShellLog {
+  try {
+    mkdirSync(dirname(logFile), { recursive: true })
+  } catch {
+    return () => {}
+  }
+  return (text) => {
+    try {
+      appendFileSync(logFile, text)
+    } catch {
+      // The log is a diagnostic aid. A write failure must not change a command result.
+    }
+  }
+}
+
+function stamp(): string {
+  return new Date().toISOString()
 }
 
 export interface ShellCommandResult {
   readonly exitCode: number | null
   readonly output: string
   readonly reason?: CleanupTrigger | 'shell-cleanup-unconfirmed'
+  readonly waitedAfterExitMs?: number
 }
 
 type CleanupTrigger = 'environment-timeout' | 'cancelled'
@@ -81,6 +107,10 @@ class ShellAttempt {
   private readonly lifecycle: ShellLifecycle
   private readonly resolve: (result: ShellCommandResult) => void
   private leaderExited = false
+  private readonly startedAt = performance.now()
+  private exitedAt?: number
+  private readonly log: ShellLog
+  private readonly command: string
   private closedNaturally = false
   private settled = false
   private trigger?: CleanupTrigger
@@ -94,7 +124,10 @@ class ShellAttempt {
   ) {
     this.lifecycle = lifecycle
     this.resolve = resolve
-    this.child = spawn('sh', ['-c', command], { cwd: directory, detached: true })
+    this.command = command
+    this.log = lifecycle.log ?? ((): void => {})
+    this.log(`\n[${stamp()}] START ${command}\n`)
+    this.child = spawn('sh', ['-c', command], { cwd: directory, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     this.launchFailed = this.child.pid === undefined
     this.deadlineAt = performance.now() + timeoutSeconds * 1000
     this.scheduleDeadline()
@@ -115,9 +148,18 @@ class ShellAttempt {
     this.deadline = setTimeout(this.scheduleDeadline, delay)
   }
 
-  private append = (chunk: Buffer): void => this.output.append(chunk)
+  private append = (chunk: Buffer): void => {
+    this.output.append(chunk)
+    this.log(chunk.toString('utf8'))
+  }
   private appendError = (error: Error): void => this.append(Buffer.from(`${error.message}\n`))
-  private observeExit = (): void => { this.leaderExited = true }
+  private observeExit = (): void => {
+    if (this.exitedAt === undefined) {
+      this.exitedAt = performance.now()
+      this.log(`[${stamp()}] EXIT ${this.command} after ${Math.round(this.exitedAt - this.startedAt)} ms; waiting for its output to close\n`)
+    }
+    this.leaderExited = true
+  }
 
   private finish(exitCode: number | null, reason?: ShellCommandResult['reason']): void {
     if (this.settled) return
@@ -131,7 +173,11 @@ class ShellAttempt {
     this.child.stdout?.off('data', this.append)
     this.child.stderr?.off('data', this.append)
     const output = this.output.format(reason === 'shell-cleanup-unconfirmed')
-    this.resolve(reason === undefined ? { exitCode, output } : { exitCode, output, reason })
+    const endedAt = performance.now()
+    const waitedMs = this.exitedAt === undefined ? undefined : Math.round(endedAt - this.exitedAt)
+    const waited = waitedMs !== undefined && waitedMs >= REPORTED_WAIT_AFTER_EXIT_MS ? { waitedAfterExitMs: waitedMs } : {}
+    this.log(`[${stamp()}] END ${this.command} exit=${exitCode} reason=${reason ?? '-'} duration=${Math.round(endedAt - this.startedAt)} ms waitedAfterExit=${waitedMs ?? '-'} ms\n`)
+    this.resolve(reason === undefined ? { exitCode, output, ...waited } : { exitCode, output, reason, ...waited })
   }
 
   private abandon = (): void => {

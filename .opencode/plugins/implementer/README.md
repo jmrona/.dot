@@ -102,6 +102,10 @@ For example, if `check-alpha` and `check-beta` are independent and `verify-integ
 
 The gate runs each proof command with `sh -c` in the working directory. Each command that times out after `proofTimeoutSeconds` runs once more. Ordinary failures are not retried. If a command times out again, its entry has `exitCode` of `null` and the reason `environment-timeout`. Each entry keeps the last 40 lines of output.
 
+Each proof command gets a closed standard input, so a command that waits for input ends instead of hanging until the timeout. The gate counts a command as finished when its output closes, not when the shell exits. A background process that inherits the output, such as a port-forward or a test server started with `&`, keeps the gate waiting. If the output closes 1 second or more after the shell exits, the entry has `waitedAfterExitMs` with that wait.
+
+While the gate runs, it appends each command, its output, its exit and its duration to `progress/gate.log` in the plugin folder. Follow it with `tail -f ~/.config/opencode/plugins/implementer/progress/gate.log`. Commands of one stage write to the log at the same time, so their output lines can interleave. The `START`, `EXIT` and `END` lines name their command.
+
 In staged `proofStages` mode, `gate.commands` contains only attempted commands, including commands that fail or fail to launch, in declared order. Skipped commands have no result. In legacy `proofCommands` mode, a synchronous launch exception can reject the gate without a `gate.commands` response.
 
 The gate then reads `git rev-parse HEAD` and `git status --porcelain -uall`. The gate passes only if all of these hold:
@@ -128,7 +132,7 @@ The plugin has no other setting. The model of each tier and the timeouts come fr
 
 ## State
 
-The plugin writes no file of its own. Its only state is the slot count of the semaphore in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
+The plugin writes the wave progress files and the gate log `progress/gate.log` in its own folder. The gate log grows with every wave; delete it whenever you like. Its only other state is the slot count of the semaphore in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
 
 ## Installation
 
