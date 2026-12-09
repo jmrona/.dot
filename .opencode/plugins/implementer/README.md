@@ -61,7 +61,7 @@ A child run fails with one of these reasons:
 - `cancelled`: the call was aborted. The tool interrupts the session.
 - `session-error: <message>`: the model id is not `provider/id`, or a session call failed.
 
-A model that is exactly `openai/hard` needs a slot from the rate-guard semaphore. The tool holds the slot while the child runs and releases it afterwards. If no slot is granted, the run fails with `session-error: no hard slot`.
+A model that is exactly `openai/hard` needs a slot from the implementer's own admission queue. If no prompt was sent, the slot can be released when its handling ends. Once a prompt is sent, the slot stays held until a successful `session.wait` started after prompt acceptance or unequivocal exact session absence. An interrupt reply, timeout or transport failure is not proof. A late custody-only wait can release the slot without changing the returned result. Without proof, it remains held and never increases the existing limit. If no slot is granted, the run fails with `session-error: no hard slot`.
 
 ### Review evidence
 
@@ -84,6 +84,8 @@ At setup, the plugin reads `implementer-prompt.md` and `reviewer-prompt.md` from
 - `stopped`: the review or the checks still failed after the last correction round. The reason is `review-failed` or `checks-failed`.
 
 Each task also has `rounds`, `reviews` and `report`. A task with `checks` also has `checks`: one entry for each run, with `passed` and `commands`. Each command entry has `command`, `exitCode`, `outputTail` and an optional `reason`.
+
+An unconfirmed remote phase is blocked with `reason: 'phase-drain-unconfirmed'` and `interruptedPhase`. That field identifies the phase and round, and can include `sessionID` and operation `admission`, `create`, `prompt`, `wait` or `report`. An unconfirmed hard child cleanup instead has `reason: 'child-cleanup-unconfirmed'` and can include the trigger and interrupt error in `interruptedPhase`. Incomplete observation does not always mean a child is writing. For example, creation can precede the prompt, and report reading can follow confirmed idle.
 
 ### Gate
 
@@ -108,7 +110,15 @@ The gate runs each proof command with `sh -c` in the working directory. If a pro
 
 On timeout or cancellation, the tool sends `SIGTERM` only while the process group leader remains its live child. After 250 ms it can send `SIGKILL` under the same condition. It allows another 500 ms to confirm natural pipe closure and the group's disappearance. The deadline bounds each attempt under normal Node scheduling, not the whole wave. It does not guarantee cleanup of descendants that escaped the group.
 
-If cleanup cannot be confirmed, the tool closes admission for the wave and returns `aborted` with `reason: 'shell-cleanup-unconfirmed'`. Already started peers finish their current phase but do not advance. Tasks are not marked verified. If the gate has not started, `gate` is `null`. Otherwise, the gate retains started command results and attempts independent Git diagnostics within one second total. Unavailable diagnostic values are `null` and `gitErrors` records failures. The gate reports any observed HEAD movement. A simultaneous cancellation is reported separately.
+If shell or hard child cleanup cannot be confirmed, the tool closes admission and aborts the wave. The priority is `shell-cleanup-unconfirmed`, `child-cleanup-unconfirmed`, `cancelled`, then ordinary results or errors. Unsafe cleanup results carry a separate `cancelled` flag. Partial commands, reports, task failures, triggers and errors remain available where observed. Tasks are not marked verified. If Gate has not started, `gate` is `null`.
+
+The first admission closure or user cancellation starts a shared one-second cutoff for remote phases and review evidence. User cancellation remains independent of admission closure. A late observation cannot start another phase or change the returned result. Started checks and proofs keep their own attempt deadlines and cleanup windows, so the cutoff does not bound the whole wave.
+
+After uncertain shell cleanup in Gate, the tool retains started commands and attempts only local `git --no-pager rev-parse HEAD` within one second, without optional locks or lazy fetching. It omits `git status`, sets `changedPaths` and `unattributed` to `null`, and explains the omission in `gitErrors.status`. It retains `headSha` and `headMoved` when known, and reports a failed HEAD diagnostic in `gitErrors.head`. Ordinary Git cancellation retains completed command and Git evidence, with unknown values `null`.
+
+The receiving orchestrator stops the delivery before its ordinary HEAD check for uncertain cleanup or any potentially writing child. This includes an unconfirmed phase drain or a terminal non-hard child timeout, cancellation or transport failure. An interrupt acknowledgement does not confirm idle. The tool can already have run Gate before it returns. The orchestrator must not launch another wave, an alternate Gate, tests or a commit in the same tree while unsafe. Resume only with positive child or shell cleanup evidence, as specified in `subagent-driven-development/SKILL.md`. After an ambiguous tool transport failure, also establish that the original invocation cannot start more work. If Gate ran during possible child writes, rerun the full wave Gate after cleanup before checkpoint, commit or retry. A missing Gate result is not evidence that Gate did not run. If it cannot be ruled out that Gate ran during possible child writes, apply the same requirement. Re-review any task whose reviewed files may have changed since review unless reliable evidence rules out a change. If re-review is required, keep the delivery stopped unless an authorised recovery path provides fresh review before a fresh Gate. If no authorised path can rerun the wave's Gate, keep the delivery stopped. A timeout or `DONE` is not proof. The plugin has no cross-session or manual tree lock, so do not launch another wave manually in that tree while it is unsafe.
+
+If an invocation returns no usable task results, including after an ordinary tool error, treat any unruled-out writer as possible. Stop before the ordinary HEAD check or retry until reliable cleanup evidence rules out every possible writer.
 
 Each proof command gets a closed standard input, so a command that waits for input ends instead of hanging until the timeout. A background process that inherits the output, such as a port-forward or a test server started with `&`, can keep the gate waiting. If settlement occurs 1 second or more after the shell exits, the entry has `waitedAfterExitMs` with that elapsed time. Settlement can follow bounded cleanup rather than natural output closure.
 
@@ -116,7 +126,7 @@ The default gate does not write raw command output to a file. The result retains
 
 In staged `proofStages` mode, `gate.commands` contains only attempted commands, including commands that fail or fail to launch, in declared order. Skipped commands have no result. In legacy `proofCommands` mode, a synchronous launch exception can reject the gate without a `gate.commands` response.
 
-The gate then reads `git rev-parse HEAD` and `git status --porcelain -uall`. The gate passes only if all of these hold:
+In ordinary operation, the gate then reads `git rev-parse HEAD` and `git status --porcelain -uall`. The gate passes only if all of these hold:
 
 - HEAD still equals `baseSha`.
 - Every proof command exited with 0.
@@ -126,7 +136,7 @@ The wave status follows from the gate:
 
 - `completed`: the gate passed, or it did not run.
 - `gate-failed`: a proof command failed or a changed path is unattributed. `gate.unattributed` contains only unattributed paths.
-- `aborted`: HEAD moved, the call was cancelled, or shell cleanup was unconfirmed. The reason identifies the cause.
+- `aborted`: HEAD moved, the call was cancelled, or shell or hard child cleanup was unconfirmed. The reason identifies the cause.
 
 The result holds `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `rootAgentSwitch`.
 
@@ -167,7 +177,7 @@ The plugin also reads the two templates of the skill `subagent-driven-developmen
 ## Known limits
 
 - The evidence is cumulative. It is not an atomic snapshot or proof of authorship. The 64 MiB limit bounds evidence collection, not model input.
-- Call the tool again for the `remaining` tasks. The default width is read at setup, so a later `/hard-limit` change applies to that default after a restart.
+- After a `completed` wave, call the tool again for the `remaining` tasks only after the safety check rules out a writer. The default width is read at setup, so a later `/hard-limit` change applies to that default after a restart.
 - The tasks of a wave share the working tree, so a check can see the half-done edits of another task. Keep checks on the task's own `writes`.
 - Opt in to a wider wave only when the independent tasks and their checks can safely share the environment. The hard semaphore is unchanged.
 - The checks have no row in the progress panel. Their results are in the task result.

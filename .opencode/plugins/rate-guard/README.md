@@ -72,7 +72,7 @@ The file is `config.json`, next to `index.ts`:
 
 `maxConcurrentHardSubagents` is a whole number from 1 to 10. The plugin reads it once at start-up. The default in the code is 2. If the file is missing, is not valid JSON, is not a JSON object, or holds a value outside 1 to 10, the plugin logs a warning that names the file and uses 2.
 
-The `implementer` plugin reads the same file. It loads the limit through `loadHardLimit` and imports the semaphore from this folder. The setup limit is the default wave width, but an optional `maxWaveSize` can select more ready tasks. That option does not change the hard slots. The `rate-guard` folder must stay next to `implementer`.
+The `implementer` plugin reads the same file. It loads the limit through `loadHardLimit` and creates its own semaphore and admission queue from this folder, separate from the native hooks above. After it sends a prompt, its hard lease stays held until a post-acceptance idle wait or unequivocal exact session absence provides positive proof. A late proof can release that lease without increasing its configured limit. This custody does not change the native hook release rules. The setup limit is the default wave width, but an optional `maxWaveSize` can select more ready tasks. That option does not change the hard slots. The `rate-guard` folder must stay next to `implementer`.
 
 ## State
 
