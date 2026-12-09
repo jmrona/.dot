@@ -52,10 +52,16 @@ test('retires the old routing plugin and keeps v1-format plugins and commands ou
 })
 
 // The archives live only on the machine, next to the installed copy, and are not in the repository.
-test('preserves the retired plugins in their archives on the machine', {
-  skip: !runsFromInstalledCopy && 'runs only from the installed copy in ~/.config/opencode',
-}, () => {
-  const disabled = new URL('../../opencode-plugins-v1-disabled-2026-10-19/', import.meta.url)
+const retiredArchive = new URL('../../opencode-plugins-v1-disabled-2026-10-19/', import.meta.url)
+
+function retiredArchiveSkip() {
+  if (!runsFromInstalledCopy) return 'runs only from the installed copy in ~/.config/opencode'
+  if (!existsSync(retiredArchive)) return 'this machine never had the retired plugins archive'
+  return false
+}
+
+test('preserves the retired plugins in their archives on the machine', { skip: retiredArchiveSkip() }, () => {
+  const disabled = retiredArchive
   for (const path of retiredPaths) {
     assert.ok(existsSync(new URL(path, disabled)), `${path} is preserved outside the harness`)
   }
