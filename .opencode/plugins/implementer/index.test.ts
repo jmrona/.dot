@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import childProcess, { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import fsPromises, { readFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
+import { Duplex } from 'node:stream'
 import { after, test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -1171,6 +1172,171 @@ test('the registered implement_wave tool marks only overly deep latest TDD evide
   assert.deepEqual(result.tasks.T1.priorTddEvidence.map(({ evidence }: { evidence: string }) => JSON.parse(evidence)), ['red to green'])
   assert.equal(result.gate.passed, true)
   assert.deepEqual(result.gate.commands, [{ command: 'printf proved', exitCode: 0, outputTail: 'proved' }])
+})
+
+async function executeUnsafeRegisteredCheck(
+  t: TestContext, tool: ToolDefinition, directory: string, input: unknown, command: string,
+): Promise<ImplementWaveOutput> {
+  const leaderExited = Promise.withResolvers<void>()
+  const descendantReady = Promise.withResolvers<string>()
+  const deadline = Promise.withResolvers<() => void>()
+  const spawn = childProcess.spawn
+  const schedule = globalThis.setTimeout
+  const realNow = performance.now.bind(performance)
+  const controller = new AbortController()
+  let deadlinePending = false
+  let expiredNow: number | undefined
+  let checkChild: ChildProcess | undefined
+  let control: Duplex | undefined
+  let checkClosed = false
+  t.mock.method(performance, 'now', (): number => expiredNow ?? realNow())
+  t.mock.method(childProcess, 'spawn', (file: string, args: readonly string[], options: SpawnOptions): ChildProcess => {
+    const isCheck = file === 'sh' && args[1] === command
+    if (isCheck) {
+      assert.equal(realpathSync(String(options.cwd)), realpathSync(directory))
+    }
+    const child = spawn(file, args, isCheck ? { ...options, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] } : options)
+    if (isCheck) {
+      const pipe = child.stdio[3]
+      assert.ok(pipe instanceof Duplex)
+      checkChild = child
+      control = pipe
+      pipe.once('data', (chunk: Buffer): void => descendantReady.resolve(chunk.toString()))
+      deadlinePending = true
+      child.once('exit', (): void => leaderExited.resolve())
+      child.once('close', (): void => { checkClosed = true })
+    }
+    return child
+  })
+  syncBuiltinESMExports()
+  t.after((): void => {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  })
+  t.mock.method(globalThis, 'setTimeout', (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]): NodeJS.Timeout => {
+    const timer = schedule(callback, delay, ...args)
+    if (deadlinePending) {
+      deadlinePending = false
+      deadline.resolve((): void => {
+        clearTimeout(timer)
+        expiredNow = realNow() + 5000
+        try { callback(...args) } finally { expiredNow = undefined }
+      })
+    }
+    return timer
+  })
+  const execution = tool.execute(input, { ...rootContext(), signal: controller.signal })
+  const settled = execution.then((output) => ({ output }), (error: unknown) => ({ error }))
+  try {
+    await Promise.race([
+      leaderExited.promise,
+      settled.then((): never => assert.fail('The check must exit its leader before the wave settles')),
+      sleep(5000, undefined, { ref: false }).then((): never => assert.fail('The check leader did not exit')),
+    ])
+    assert.equal(existsSync(join(directory, '.git/check-started')), true)
+    assert.equal(await Promise.race([
+      descendantReady.promise,
+      settled.then((): never => assert.fail('The descendant must be ready before the wave settles')),
+      sleep(5000, undefined, { ref: false }).then((): never => assert.fail('The descendant did not become ready')),
+    ]), 'descendant-ready')
+    assert.equal(checkChild?.exitCode, 0, 'The check leader must exit successfully')
+    assert.equal(checkClosed, false, 'The descendant must keep the check output open')
+    assert.equal(control?.writableEnded, false, 'The descendant must remain blocked on the control pipe')
+    const watchdog = new AbortController()
+    let expire: () => void
+    try {
+      expire = await Promise.race([
+        deadline.promise,
+        settled.then((): never => assert.fail('The check deadline must be captured before the wave settles')),
+        sleep(5000, undefined, { ref: false, signal: watchdog.signal })
+          .then((): never => assert.fail('The check deadline was not captured')),
+      ])
+    } finally {
+      watchdog.abort()
+    }
+    expire()
+    await settled
+    await assert.doesNotReject(execution, 'The registered tool must return a structured abort instead of a serialisation error')
+    return await execution
+  } finally {
+    control?.end()
+    controller.abort()
+    await settled
+  }
+}
+
+test('the registered tool preserves an unsafe check abort when concerns exceed the serialisation depth', async (t): Promise<void> => {
+  const depth = 12_000
+  const concerns = `${'['.repeat(depth)}0${']'.repeat(depth)}`
+  const report = { status: 'DONE', summary: 'readable summary', tddEvidence: 'readable evidence', environmentFailures: ['readable failure'], extra: 'readable extra' }
+  const reply = `\`\`\`json\n${JSON.stringify(report).slice(0, -1)},"concerns":${concerns}}\n\`\`\``
+  const { tool, directory, baseSha } = await registeredToolFor(t, [reply])
+  const [task] = validInput().tasks as object[]
+  const command = '(printf descendant-ready >&3; IFS= read -r ignored <&3 || :) & printf inherited; : > .git/check-started'
+  const input = decodeRegisteredInput(tool, validInput({
+    baseSha, tasks: [{ ...task, checks: [command] }], checkTimeoutSeconds: 5, proofCommands: [],
+  }))
+
+  const output = await executeUnsafeRegisteredCheck(t, tool, directory, input, command)
+  const result = JSON.parse(output.output)
+
+  assert.equal(output.metadata.status, 'aborted')
+  assert.equal(output.content, output.output)
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+  assert.equal(result.gate, null)
+  assert.equal(result.tasks.T1.checks[0].passed, false)
+  assert.equal(result.tasks.T1.checks[0].commands[0].command, command)
+  assert.equal(result.tasks.T1.checks[0].commands[0].exitCode, null)
+  assert.equal(result.tasks.T1.checks[0].commands[0].outputTail, 'inherited')
+  assert.equal(result.tasks.T1.checks[0].commands[0].reason, 'shell-cleanup-unconfirmed')
+  const { concerns: omitted, ...readable } = result.tasks.T1.report
+  assert.equal(omitted.omitted, true)
+  assert.match(omitted.reason, /nesting.*serialisation limit/)
+  assert.deepEqual(readable, report)
+  const timings: WaveTimings = result.timings
+  assert.ok(Number.isFinite(timings.totalMs) && timings.totalMs >= 0)
+  assert.ok(timings.phases.some((span) => span.phase === 'check-attempt' && span.outcome === 'shell-cleanup-unconfirmed' && span.durationMs >= 0))
+})
+
+test('the registered tool omits every overly deep report field while retaining readable sibling reports', async (t): Promise<void> => {
+  isolateSetupGitEnvironment(t)
+  const depth = 12_000
+  const deep = `${'['.repeat(depth)}0${']'.repeat(depth)}`
+  const report = { status: 'DONE', summary: 'latest', concerns: ['readable'], environmentFailures: [], note: 'readable extra' }
+  const reply = `\`\`\`json\n${JSON.stringify(report).slice(0, -1)},"tddEvidence":${deep},"extraDeep":${deep},"__proto__":{"value":"own field"}}\n\`\`\``
+  const sibling = { status: 'DONE', summary: 'sibling', tddEvidence: 'sibling evidence', concerns: [], environmentFailures: [], extra: 'sibling extra' }
+  const peerReachedReview = Promise.withResolvers<void>()
+  const { tool, directory, baseSha } = await registeredToolFor(t, (prompt): string => {
+    if (prompt.includes('## Task under review')) return PASS_REPLY
+    return prompt.includes('\nId: T2\n') ? fenced(sibling) : reply
+  }, (id): Promise<void> => {
+    if (id === 'child-1') return peerReachedReview.promise
+    if (id === 'child-3') peerReachedReview.resolve()
+    return Promise.resolve()
+  })
+  const [task, peer] = twoTaskInput(baseSha).tasks as object[]
+  const command = '(printf descendant-ready >&3; IFS= read -r ignored <&3 || :) & printf inherited; : > .git/check-started'
+  const input = decodeRegisteredInput(tool, twoTaskInput(baseSha, {
+    tasks: [{ ...task, checks: [command] }, peer], checkTimeoutSeconds: 5, proofCommands: [],
+  }))
+
+  const output = await executeUnsafeRegisteredCheck(t, tool, directory, input, command)
+  const result = JSON.parse(output.output)
+  const { tddEvidence, extraDeep, ...readable } = result.tasks.T1.report
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.reason, 'shell-cleanup-unconfirmed')
+  assert.deepEqual(tddEvidence, {
+    omitted: true,
+    reason: 'TDD evidence nesting exceeds the JSON serialisation limit. Use a shallower evidence structure.',
+  })
+  assert.equal(extraDeep.omitted, true)
+  assert.match(extraDeep.reason, /nesting.*serialisation limit/)
+  assert.equal(Object.hasOwn(readable, '__proto__'), true)
+  assert.deepEqual(readable.__proto__, { value: 'own field' })
+  assert.deepEqual(Object.fromEntries(Object.entries(readable).filter(([field]) => field !== '__proto__')), report)
+  assert.deepEqual(result.tasks.T2.report, sibling)
 })
 
 test('the registered implement_wave tool verifies a wave with staged proofs', async (t) => {

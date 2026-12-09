@@ -22,6 +22,10 @@ const OMITTED_TDD_EVIDENCE = {
   omitted: true,
   reason: 'TDD evidence nesting exceeds the JSON serialisation limit. Use a shallower evidence structure.',
 } as const
+const OMITTED_REPORT_FIELD = {
+  omitted: true,
+  reason: 'Report field nesting exceeds the JSON serialisation limit. Use a shallower structure.',
+} as const
 
 function childPromptBody(template: string, fileName: string): string {
   const start = template.lastIndexOf(TEXT_BLOCK_OPENING)
@@ -106,6 +110,19 @@ function serialiseWaveResult(result: WaveResult & { readonly rootAgentSwitch: st
     const tasks = { ...result.tasks }
     for (const [id, outcome] of Object.entries(result.tasks)) {
       if (outcome.report === null) continue
+      if (result.status === 'aborted') {
+        const report = Object.fromEntries(Object.entries(outcome.report))
+        for (const [field, value] of Object.entries(outcome.report)) {
+          try {
+            JSON.stringify({ tasks: { [id]: { report: { [field]: value } } } }, null, 2)
+          } catch (probeError: unknown) {
+            if (!exceedsSerialisationDepth(probeError)) throw probeError
+            report[field] = field === 'tddEvidence' ? OMITTED_TDD_EVIDENCE : OMITTED_REPORT_FIELD
+          }
+        }
+        tasks[id] = { ...outcome, report }
+        continue
+      }
       try {
         const report = { tddEvidence: outcome.report.tddEvidence }
         JSON.stringify({ tasks: { [id]: { report } } }, null, 2)
