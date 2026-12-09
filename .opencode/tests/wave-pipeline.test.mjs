@@ -102,6 +102,16 @@ test('development skill stops possible child writers before the ordinary HEAD ch
   assert.match(beforeHead, /no[^.]*cross-session[^.]*lock/i)
 })
 
+test('development skill warns against manually launching another wave in an unsafe tree', () => {
+  const running = section(development(), '## Running a Wave with implement_wave')
+  const afterCall = running.slice(running.indexOf('After every call'))
+  const headCheck = afterCall.indexOf('git rev-parse HEAD')
+  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
+  const beforeHead = afterCall.slice(0, headCheck)
+
+  assert.match(beforeHead, /^The plugin has no cross-session or manual tree lock\. Warn the user not to launch another wave manually in that tree while it is unsafe\./m)
+})
+
 test('development skill scans every result for possible writers before allowing the HEAD check', () => {
   const running = section(development(), '## Running a Wave with implement_wave')
   const afterCall = running.slice(running.indexOf('After every call'))

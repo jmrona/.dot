@@ -598,6 +598,32 @@ for (const operation of ['prompt', 'wait'] as const) {
   })
 }
 
+test('an untyped prompt rejection naming the hard child keeps its slot after interrupt acknowledgement', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const prompt = Promise.withResolvers<void>()
+  const fake = createFakeApi({ promptReply: prompt.promise })
+  const { runner, semaphore } = createRunner(fake)
+  const competitor = new AbortController()
+  const running = runner.run(specFor({ model: HARD_MODEL }))
+  const next = semaphore.acquire('next', 'next-call', competitor.signal)
+  try {
+    await immediateCheckpoint()
+    prompt.reject(Object.assign(new Error('Session not found'), { sessionID: CHILD_ID }))
+    await immediateCheckpoint()
+    assert.deepEqual(fake.calls.at(-1), { method: 'interrupt', args: { sessionID: CHILD_ID } })
+    now = 1000
+    t.mock.timers.tick(1000)
+
+    assert.deepEqual(await running, { ok: false, reason: 'session-error: Session not found', sessionID: CHILD_ID })
+    assert.equal(await Promise.race([next, immediateCheckpoint()]), undefined, 'An untyped rejection and interrupt acknowledgement are not idle proof')
+  } finally {
+    competitor.abort()
+    if (await next) semaphore.release()
+  }
+})
+
 test('a hard wait absence wins over cancellation re-entering its idle observer', async (t): Promise<void> => {
   let now = 0
   t.mock.method(performance, 'now', (): number => now)

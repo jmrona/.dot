@@ -693,6 +693,13 @@ test('retains HEAD when the Git failure finish callback cancels Gate', async ():
   })
 })
 
+test('propagates an ordinary status failure after reading a valid HEAD', async (): Promise<void> => {
+  writeFileSync(join(directory, '.git', 'index'), 'invalid index\n')
+  assert.equal(git('rev-parse', 'HEAD'), baseSha)
+
+  await assert.rejects(runGate(input({ proofCommands: [] })), /git status --porcelain -uall failed/)
+})
+
 test('records an environment timeout after a command times out twice', async () => {
   const result = await runGate(input({ proofCommands: ['echo started; exec sleep 2'], proofTimeoutSeconds: 0.2 }))
   const entry = result.commands[0]
