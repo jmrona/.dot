@@ -81,16 +81,17 @@ test('reviewer prompt dispatches in the foreground without background', () => {
   assert.doesNotMatch(reviewer(), /background: true/)
 })
 
-test('reviewer prompt receives the diff against the wave base limited to writes', () => {
-  assert.match(reviewer(), /git diff <wave-base> -- <writes>/)
+test('reviewer prompt receives the change evidence limited to writes', () => {
+  assert.match(reviewer(), /change evidence for the task's `writes`/)
+  assert.match(reviewer(), /fallback pipeline, the parent supplies the task diff/)
 })
 
-test('reviewer prompt receives the full content of new untracked files in writes', () => {
-  assert.match(reviewer(), /full content of new untracked files in `writes`/)
+test('reviewer prompt receives the contents of new untracked files', () => {
+  assert.match(reviewer(), /new untracked contents/)
 })
 
 test('reviewer prompt receives the list of each sibling writes', () => {
-  assert.match(reviewer(), /each sibling's `writes`/)
+  assert.match(reviewer(), /declared `writes` of siblings in the selected wave/)
 })
 
 test('reviewer prompt judges only the paths of the task', () => {
@@ -98,11 +99,11 @@ test('reviewer prompt judges only the paths of the task', () => {
 })
 
 test('reviewer prompt forbids flagging sibling files', () => {
-  assert.match(reviewer(), /Do not flag sibling files/)
+  assert.match(reviewer(), /Do not flag sibling-only paths/)
 })
 
 test('reviewer prompt forbids relying on the content of sibling files', () => {
-  assert.match(reviewer(), /do not rely on their content/)
+  assert.match(reviewer(), /Do not flag sibling-only paths or rely on their contents/)
 })
 
 test('reviewer prompt allows relying on stable foundation interfaces', () => {
@@ -141,16 +142,16 @@ test('implementer refactor exception limits green tests to the test files in wri
   assert.match(implementer(), /existing test files in `writes` must stay green/)
 })
 
-test('reviewer prompt is dispatched as each implementer returns DONE or DONE_WITH_CONCERNS', () => {
-  assert.match(reviewer(), /as soon as that implementer returns `DONE` or `DONE_WITH_CONCERNS`/)
+test('reviewer prompt is dispatched after each implementer returns DONE or DONE_WITH_CONCERNS', () => {
+  assert.match(reviewer(), /After an implementer returns `DONE` or `DONE_WITH_CONCERNS`/)
 })
 
 test('reviewer prompt receives a diff against the base copy for paths already dirty at the wave base', () => {
-  assert.match(reviewer(), /diff against the base copy for paths that were already dirty/)
+  assert.match(reviewer(), /diff against the base copy for paths already dirty/)
 })
 
 test('reviewer prompt receives the diff -ruN against the task baseline in a non-git project', () => {
-  assert.match(reviewer(), /non-git project[^\n]*`diff -ruN` against the task baseline/)
+  assert.match(reviewer(), /In a non-Git project, the parent supplies the diff against the task baseline/)
 })
 
 test('implementer role selection sends a task of unsure difficulty to complex-worker on openai/hard', () => {

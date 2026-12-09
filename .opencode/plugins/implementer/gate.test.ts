@@ -1138,3 +1138,43 @@ test('writes each command, its output and its timing to the shell log', async ()
     rmSync(logDirectory, { recursive: true, force: true })
   }
 })
+
+test('redacts a secret from the environment in the proof output tail', async (t) => {
+  process.env.IMPLEMENTER_TEST_TOKEN = 'env-secret-token-value-123'
+  t.after(() => delete process.env.IMPLEMENTER_TEST_TOKEN)
+  const result = await runGate(input({ proofCommands: ['echo "using $IMPLEMENTER_TEST_TOKEN now"'] }))
+  assert.equal(result.commands[0]?.exitCode, 0)
+  assert.equal(result.commands[0]?.outputTail, 'using [REDACTED] now')
+})
+
+test('redacts a secret that a proof reads from a .env file in the working directory', async () => {
+  writeFileSync(join(directory, '.env'), 'LOCAL_DB_PASSWORD=dotenv-password-value\n')
+  const result = await runGate(input({ proofCommands: ['grep PASSWORD .env'], attributablePaths: ['.env'] }))
+  assert.equal(result.commands[0]?.outputTail, 'LOCAL_DB_PASSWORD=[REDACTED]')
+  assert.doesNotMatch(JSON.stringify(result), /dotenv-password-value/)
+})
+
+test('redacts a token written in the proof command itself', async () => {
+  const result = await runGate(input({ proofCommands: ['true ghp_abcdefghijklmnopqrstuvwxyz0123'] }))
+  assert.equal(result.commands[0]?.command, 'true [REDACTED]')
+})
+
+test('redacts a secret split across output chunks in the log', async (t) => {
+  process.env.IMPLEMENTER_SPLIT_TOKEN = 'split-secret-value-0123456789'
+  t.after(() => delete process.env.IMPLEMENTER_SPLIT_TOKEN)
+  const lines: string[] = []
+  const command = 'printf "%s" "$IMPLEMENTER_SPLIT_TOKEN" | head -c 10; sleep 0.2; printf "%s end\\n" "$(printf "%s" "$IMPLEMENTER_SPLIT_TOKEN" | tail -c +11)"'
+  const result = await runGate(input({ proofCommands: [command], log: (text) => lines.push(text) }))
+  const log = lines.join('')
+  assert.equal(result.commands[0]?.outputTail, '[REDACTED] end')
+  assert.match(log, /^\[REDACTED\] end$/m)
+  assert.doesNotMatch(log, /split-secr|0123456789/)
+})
+
+test('redacts secrets in task check output', async (t) => {
+  process.env.IMPLEMENTER_CHECK_SECRET = 'check-secret-value-456'
+  t.after(() => delete process.env.IMPLEMENTER_CHECK_SECRET)
+  const [result] = await runChecks({ directory, commands: ['echo $IMPLEMENTER_CHECK_SECRET; exit 1'], timeoutSeconds: 5 })
+  assert.equal(result?.exitCode, 1)
+  assert.equal(result?.outputTail, '[REDACTED]')
+})

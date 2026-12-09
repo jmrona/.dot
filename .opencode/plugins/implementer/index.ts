@@ -7,6 +7,7 @@ import { loadHardLimit } from '../rate-guard/config.ts'
 import { createSlotSemaphore, type SlotSemaphore } from '../rate-guard/semaphore.ts'
 import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
 import { runGate, type GateInput, type GateResult } from './gate.ts'
+import { assessWaveSafety } from './safety.ts'
 import { clearProgressFiles, createProgressRecorder, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
 import { DEFAULT_MAX_WAVE_SIZE, planWave, type WavePlan } from './wave-plan.ts'
 import { runWave, type PromptTemplates, type WaveResult } from './wave-runner.ts'
@@ -210,7 +211,8 @@ async function executeWave(
   if (directory === undefined) {
     return toOutput({ status: 'aborted', reason: MISSING_DIRECTORY_REASON, rootAgentSwitch })
   }
-  const result = { ...(await runPlannedWave(dependencies, plan, context, directory)), rootAgentSwitch }
+  const wave = await runPlannedWave(dependencies, plan, context, directory)
+  const result = { ...wave, rootAgentSwitch, ...assessWaveSafety(wave) }
   return toOutput(result, serialiseWaveResult(result))
 }
 

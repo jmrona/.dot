@@ -1,21 +1,25 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const configRoot = fileURLToPath(new URL('../', import.meta.url))
 const config = JSON.parse(readFileSync(join(configRoot, 'opencode.json'), 'utf8'))
-const expectedInstructions = readdirSync(join(configRoot, 'rules', 'common'), { withFileTypes: true })
+const expectedRuleNames = readdirSync(join(configRoot, 'rules', 'common'), { withFileTypes: true })
   .filter((file) => file.isFile() && file.name.endsWith('.md'))
-  .map((file) => resolve(configRoot, 'rules', 'common', file.name))
+  .map((file) => file.name)
   .sort()
 
+// opencode.json names the installed rules in ~/.config/opencode by absolute path, so this test
+// compares rule names and checks each one against the copy next to this file. It passes in the
+// repository and in the installed copy alike.
 test('uses the lead alias by default and loads every common rule by explicit path and no language rule', () => {
   assert.equal(config.model, 'openai/lead')
-  assert.deepEqual(config.instructions, expectedInstructions)
-  assert.ok(config.instructions.every((instruction) => instruction.includes(`${sep}rules${sep}common${sep}`)))
-  assert.ok(config.instructions.every((instruction) => existsSync(instruction)))
+  assert.deepEqual(config.instructions.map((instruction) => basename(instruction)), expectedRuleNames)
+  assert.equal(new Set(config.instructions.map((instruction) => dirname(instruction))).size, 1, 'every rule comes from one folder')
+  assert.ok(config.instructions.every((instruction) => instruction.endsWith(`${sep}.config${sep}opencode${sep}rules${sep}common${sep}${basename(instruction)}`)))
+  assert.ok(config.instructions.every((instruction) => existsSync(join(configRoot, 'rules', 'common', basename(instruction)))))
   assert.ok(config.instructions.every((instruction) => !['*', '?', '[', ']'].some((marker) => instruction.includes(marker))))
 })
 
