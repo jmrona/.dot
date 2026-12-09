@@ -64,171 +64,53 @@ test('wave documentation describes history timings and unsafe cleanup', () => {
   assert.ok(/`maxWaveSize`/.test(read('plugins/rate-guard/README.md')))
 })
 
-test('development skill handles unsafe cleanup before the ordinary HEAD check', () => {
+test('development skill leaves the safety decision to the tool', () => {
   const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('Because the proof commands run'))
-  const unsafe = afterCall.indexOf("reason: 'shell-cleanup-unconfirmed'")
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-
-  assert.ok(unsafe >= 0, 'the after-call procedure must handle unsafe cleanup')
-  assert.ok(headCheck > unsafe, 'unsafe cleanup must precede the ordinary HEAD check')
-  const unsafeProcedure = afterCall.slice(unsafe, headCheck)
-  assert.match(unsafeProcedure, /stop[^.]*report[^.]*shell-cleanup-unconfirmed/i)
-  assert.match(unsafeProcedure, /do not run[^.]*tools[^.]*commit/i)
-  assert.match(unsafeProcedure, /cancellation[^.]*HEAD movement[^.]*separately/i)
-  assert.match(unsafeProcedure, /if the result does not have reason[^.]*shell-cleanup-unconfirmed/i)
-  assert.match(afterCall.slice(headCheck), /if they differ[^.]*stop[^.]*tell the user/i)
+  assert.match(running, /Every result of a wave that started carries `safeToContinue`, `safetyIssues` and, when it is `false`, `userAction`\./)
+  assert.match(running, /do not re-derive it from task reasons, phases or abort reasons/)
+  assert.match(running, /reason `shell-cleanup-unconfirmed` or `child-cleanup-unconfirmed` always has `safeToContinue: false`/)
 })
 
-test('development skill stops possible child writers before the ordinary HEAD check until there is positive evidence', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /child-cleanup-unconfirmed[^.]*stop/i)
-  const hardStop = /^If the result is `aborted` with `reason: 'child-cleanup-unconfirmed'`, stop this delivery before the ordinary HEAD check\.$/m
-  assert.match(beforeHead, hardStop)
-  assert.doesNotMatch(beforeHead.replace('`, stop this delivery', '`, do not stop this delivery'), hardStop)
-  assert.match(beforeHead, /phase-drain-unconfirmed[^.]*interruptedPhase/i)
-  assert.match(beforeHead, /`implement`[^.]*`correct`[^.]*`prompt`[^.]*`wait`/i)
-  assert.match(beforeHead, /unknown[^.]*may still be writing/i)
-  assert.match(beforeHead, /do not[^.]*another wave[^.]*alternate Gate[^.]*tests[^.]*commit[^.]*same tree/i)
-  assert.match(beforeHead, /post-acceptance `session\.wait` confirms idle, reliable evidence shows no prompt was sent, or unequivocal exact session absence/i)
-  assert.match(beforeHead, /^If shell cleanup is uncertain or a child may still write, do not launch another wave, an alternate Gate, tests or commit in the same tree while unsafe\. Resume only after a post-acceptance `session\.wait` confirms idle, reliable evidence shows no prompt was sent, or unequivocal exact session absence is established for each possible child writer\./m)
-  assert.match(beforeHead, /If evidence is unknown, do not resume automatically\./)
-  assert.match(beforeHead, /timeout[^.]*`DONE`[^.]*not[^.]*proof/i)
-  assert.match(beforeHead, /no[^.]*cross-session[^.]*lock/i)
+test('development skill does not ask the orchestrator to prove process or session cleanup itself', () => {
+  const skill = development()
+  for (const term of ['interruptedPhase', 'phase-drain-unconfirmed', 'session.wait', 'ESRCH', 'custody']) {
+    assert.ok(!skill.includes(term), `the skill no longer names ${term}`)
+  }
 })
 
-test('development skill warns against manually launching another wave in an unsafe tree', () => {
+test('development skill stops and shows userAction when the wave is not safe', () => {
   const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /^The plugin has no cross-session or manual tree lock\. Warn the user not to launch another wave manually in that tree while it is unsafe\./m)
+  const stop = running.slice(running.indexOf('If `safeToContinue` is `false`, stop this delivery.'))
+  assert.ok(stop.length > 0, 'the stop rule exists')
+  assert.match(stop, /Show the user `userAction` and each entry of `safetyIssues`\./)
+  assert.match(stop, /Do not start another wave, gate, test run or commit in this tree, and do not retry a task, until the user confirms that the cleanup is done\./)
 })
 
-test('development skill scans every result for possible writers before allowing the HEAD check', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /^Inspect every task with `reason: 'phase-drain-unconfirmed'` and its `interruptedPhase` regardless of the wave result or abort reason\./m)
-  assert.match(beforeHead, /including `cancelled`/i)
-  const phaseDrain = beforeHead.split('\n').find((line) => line.startsWith('Inspect every task with'))
-  assert.match(phaseDrain, /If a child may still write, stop this delivery before the ordinary HEAD check until reliable evidence rules out a writer\./)
-  assert.match(beforeHead, /if the result does not have reason `shell-cleanup-unconfirmed` and no child can still write, compare `$/i)
+test('development skill treats a failed tool call without a result as unsafe', () => {
+  assert.match(development(), /If the tool call fails and returns no result, treat it as `safeToContinue: false`\./)
 })
 
-test('development skill scans terminal child failures for possible writers before the ordinary HEAD check', () => {
+test('development skill runs the HEAD check only on a safe result', () => {
   const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /^Inspect every task for a possible child writer regardless of task or wave result, including non-hard children\./m)
-  assert.match(beforeHead, /^Inspect every task with a terminal `child-timeout`, `cancelled` or `session-error:` result regardless of wave status, including `completed` with blocked tasks\./m)
-  const terminal = beforeHead.split('\n').find((line) => line.startsWith('Inspect every task with a terminal'))
-  assert.match(terminal, /A non-hard child can still write after a terminal result, even without `interruptedPhase`\./)
-  assert.match(terminal, /An interrupt acknowledgement is not idle proof\./)
-  assert.match(terminal, /Treat a transport failure that cannot rule out a writer as a possible writer\./)
-  assert.match(terminal, /This includes a transport failure of the tool call itself\./)
-  assert.match(terminal, /If a child may still write, stop this delivery before the ordinary HEAD check until reliable evidence rules out a writer\./)
+  const stop = running.indexOf('If `safeToContinue` is `false`, stop this delivery.')
+  const head = running.indexOf('If `safeToContinue` is `true`, compare `git rev-parse HEAD` with `baseSha`.')
+  assert.ok(stop >= 0 && head > stop, 'the stop rule precedes the HEAD check')
+  assert.match(running.slice(head), /If they differ, a subagent committed, so stop and tell the user\./)
 })
 
-test('development skill refreshes Gate after a possible writer stops', () => {
+test('remaining-task and blocked-task retries wait for a safe result', () => {
   const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /If Gate ran during possible child writes, rerun the full wave Gate after cleanup before checkpoint, commit or retry\./)
-  assert.match(beforeHead, /Rerun all selected proofs, HEAD and changed-path attribution\./)
-  assert.doesNotMatch(beforeHead, /Skip this rerun only if reliable evidence establishes that no relevant files changed after Gate\./)
-  assert.match(beforeHead, /Re-review any task whose reviewed files may have changed since review unless reliable evidence rules out a change\./)
-  assert.doesNotMatch(read('plugins/implementer/README.md'), /unless reliable evidence establishes that no relevant files changed after Gate\./)
-})
-
-test('wave policy requires a fresh Gate when its earlier execution cannot be ruled out', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-  const instruction = /If Gate ran during possible child writes, rerun the full wave Gate after cleanup before checkpoint, commit or retry\. A missing Gate result is not evidence that Gate did not run\. If it cannot be ruled out that Gate ran during possible child writes, apply the same requirement\./
-
-  assert.ok(instruction.test(beforeHead), 'the development skill treats an unknown Gate outcome as potentially stale')
-  assert.ok(instruction.test(read('plugins/implementer/README.md')), 'the implementer README treats an unknown Gate outcome as potentially stale')
-})
-
-test('development skill keeps the delivery stopped if authorised re-review is unavailable', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /If re-review is required, keep this delivery stopped\./)
-  assert.match(beforeHead, /The tool owns reviews for its wave, so do not dispatch reviewers yourself\./)
-  assert.match(beforeHead, /Do not run a fresh Gate, checkpoint, commit or retry without an authorised recovery path that provides fresh review before a fresh Gate\./)
-  assert.match(beforeHead, /If no authorised path can rerun this wave's Gate, keep this delivery stopped\./)
-  assert.match(read('plugins/implementer/README.md'), /If re-review is required, keep the delivery stopped unless an authorised recovery path provides fresh review before a fresh Gate\./)
-})
-
-test('development skill requires dispatch cessation and cleanup after an ambiguous tool transport failure', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-
-  assert.match(beforeHead, /If a tool transport failure can leave the original invocation running, stop before the ordinary HEAD check\./)
-  assert.match(beforeHead, /Before resuming, obtain reliable evidence that the original invocation cannot start more work\./)
-  assert.match(beforeHead, /Establish cleanup for all work it started, including every possible child writer and shell\./)
-  assert.match(beforeHead, /Until both proofs are established, do not launch another wave, an alternate Gate, tests or commit in the same tree\./)
-  assert.match(beforeHead, /If either proof is unknown, do not resume automatically\./)
-})
-
-test('wave policy stops on ordinary tool errors without usable task results until writers are ruled out', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const afterCall = running.slice(running.indexOf('After every call'))
-  const headCheck = afterCall.indexOf('git rev-parse HEAD')
-  assert.ok(headCheck >= 0, 'the ordinary HEAD check exists')
-  const beforeHead = afterCall.slice(0, headCheck)
-  const instruction = /If an invocation returns no usable task results, including after an ordinary tool error, treat any unruled-out writer as possible\. Stop before the ordinary HEAD check or retry until reliable cleanup evidence rules out every possible writer\./
-
-  assert.match(beforeHead, instruction)
-  assert.match(read('plugins/implementer/README.md'), instruction)
-})
-
-test('development skill does not retry a blocked task while its child may still write', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const blocked = running.split('\n').find((line) => line.startsWith('- `blocked` task:'))
-  assert.ok(blocked, 'the blocked-task instruction exists')
-  assert.match(blocked, /if the task may still have a writing child, do not retry it until positive evidence rules out a writer/i)
-  assert.doesNotMatch(blocked, /no live agent exists/i)
-})
-
-test('implementer README limits remaining-task retries to completed waves', () => {
+  assert.match(running, /After any `completed` result with `safeToContinue: true`, call the tool again for the tasks in `remaining`/)
+  assert.match(running, /`blocked` task: If `safeToContinue` is `false`, do not retry it until the user confirms the cleanup\./)
   const limits = section(read('plugins/implementer/README.md'), '## Known limits')
-  assert.match(limits, /after a `completed` wave, call the tool again for the `remaining` tasks/i)
-  assert.doesNotMatch(limits, /^- Call the tool again for the `remaining` tasks/m)
+  assert.match(limits, /After a `completed` wave, call the tool again for the `remaining` tasks only when `safeToContinue` is `true`\./)
 })
 
-test('remaining-task retries wait until possible writers are ruled out', () => {
-  const running = section(development(), '## Running a Wave with implement_wave')
-  const limits = section(read('plugins/implementer/README.md'), '## Known limits')
-
-  assert.match(running, /After any `completed` result, once the safety check above rules out a writer, call the tool again for the tasks in `remaining`/)
-  assert.match(limits, /After a `completed` wave, call the tool again for the `remaining` tasks only after the safety check rules out a writer\./)
+test('implementer README documents the safety fields', () => {
+  const readme = read('plugins/implementer/README.md')
+  assert.match(readme, /`safeToContinue`/)
+  assert.match(readme, /`safetyIssues`/)
+  assert.match(readme, /`userAction`/)
 })
 
 test('development skill requires each task to declare writes', () => {

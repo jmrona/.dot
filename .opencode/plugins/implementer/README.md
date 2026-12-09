@@ -124,6 +124,17 @@ Each proof command gets a closed standard input, so a command that waits for inp
 
 The default gate does not write raw command output to a file. The result retains command exit codes, output tails and timings.
 
+#### Secrets in output
+
+`redact.ts` replaces secrets with `[REDACTED]` before any command text leaves the tool. It covers the `outputTail` and `command` of every gate and check result, launch errors, and the shell log when one is configured. The log receives whole lines only, so a secret split across output chunks is still found.
+
+The redactor knows two kinds of secret:
+
+- Values: each environment variable of the opencode process, and each key of the `.env` files at the root of the working directory, whose name has a part such as `TOKEN`, `SECRET`, `PASSWORD`, `KEY`, `AUTH`, `COOKIE`, `DSN` or `DATABASE_URL`. Values shorter than 8 characters and absolute paths are skipped. `.env.example`, `.env.sample`, `.env.template`, `.env.dist` and `.env.defaults` are not read. The end of a known value at the start of a truncated tail is redacted too.
+- Formats: GitHub, GitLab, OpenAI, Anthropic, Stripe, Slack, AWS, Google and npm tokens, JWTs, `Bearer`, `Basic` and `Token` credentials, PEM private keys, passwords in URLs, and `password=`, `token:` or `client_secret` style pairs. The label stays, so `postgres://app:[REDACTED]@db` still shows the user and host.
+
+Redaction is a safety net, not a guarantee. A secret in a variable with an ordinary name, in a nested `.env` file, or in an unknown format can still pass. A pair such as `token: abc123` in test output can be hidden even when it is not a secret. Child session reports and reviews are not redacted, because the tool does not run those commands.
+
 In staged `proofStages` mode, `gate.commands` contains only attempted commands, including commands that fail or fail to launch, in declared order. Skipped commands have no result. In legacy `proofCommands` mode, a synchronous launch exception can reject the gate without a `gate.commands` response.
 
 In ordinary operation, the gate then reads `git rev-parse HEAD` and `git status --porcelain -uall`. The gate passes only if all of these hold:
@@ -138,7 +149,23 @@ The wave status follows from the gate:
 - `gate-failed`: a proof command failed or a changed path is unattributed. `gate.unattributed` contains only unattributed paths.
 - `aborted`: HEAD moved, the call was cancelled, or shell or hard child cleanup was unconfirmed. The reason identifies the cause.
 
-The result holds `status`, `wave`, `tasks`, `gate`, `held`, `remaining` and `rootAgentSwitch`.
+The result holds `status`, `wave`, `tasks`, `gate`, `held`, `remaining`, `rootAgentSwitch`, `safeToContinue` and `safetyIssues`.
+
+### Safety
+
+`safety.ts` decides whether the orchestrator can go on after a wave, so the skill does not have to. The result carries these fields:
+
+- `safeToContinue`: `false` when a command or a child session started by the wave may still be running or writing, or when a subagent committed.
+- `safetyIssues`: one entry for each cause, with `kind`, `detail`, and `taskID` and `sessionID` when known. `kind` is `shell-may-run`, `child-may-write` or `head-moved`.
+- `userAction`: only when `safeToContinue` is `false`. It tells the user what to check, such as the child sessions to open, and to start nothing else in the tree until then.
+
+A task counts as a possible writer when it is `blocked` with one of these reasons:
+
+- `child-cleanup-unconfirmed`;
+- `phase-drain-unconfirmed` in the `implement` or `correct` phase, with operation `prompt`, `wait` or unknown, or with no `interruptedPhase`;
+- `child-timeout`, `cancelled`, or a `session-error:` raised after a session exists. `session-error: no hard slot` and `session-error: model must be provider/id` do not count.
+
+The wave reasons `shell-cleanup-unconfirmed` and `child-cleanup-unconfirmed` and a moved HEAD are always unsafe. If the gate ran while a child could still write, `userAction` asks to run the wave again after the cleanup. The `invalid-args`, `nothing-to-run` and missing-directory results start nothing and carry no safety fields.
 
 Started waves also return `timings`, with monotonic elapsed milliseconds for the total and started phases. Task rounds separate hard admission, child execution, checks and review evidence. Gate shell, Git and individual attempts have separate entries. Attempts identify their position and outcome. Skipped phases are absent, and overlapping durations must not be added to infer the total. Timings contain no commands, output or prompts.
 
@@ -177,7 +204,7 @@ The plugin also reads the two templates of the skill `subagent-driven-developmen
 ## Known limits
 
 - The evidence is cumulative. It is not an atomic snapshot or proof of authorship. The 64 MiB limit bounds evidence collection, not model input.
-- After a `completed` wave, call the tool again for the `remaining` tasks only after the safety check rules out a writer. The default width is read at setup, so a later `/hard-limit` change applies to that default after a restart.
+- After a `completed` wave, call the tool again for the `remaining` tasks only when `safeToContinue` is `true`. The default width is read at setup, so a later `/hard-limit` change applies to that default after a restart.
 - The tasks of a wave share the working tree, so a check can see the half-done edits of another task. Keep checks on the task's own `writes`.
 - Opt in to a wider wave only when the independent tasks and their checks can safely share the environment. The hard semaphore is unchanged.
 - The checks have no row in the progress panel. Their results are in the task result.

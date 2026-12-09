@@ -3,6 +3,7 @@ import { addAbortListener } from 'node:events'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 
+import type { Redactor } from './redact.ts'
 import type { FinishTiming, TimingOutcome } from './wave-timings.ts'
 
 const TERM_GRACE_MS = 250
@@ -19,6 +20,7 @@ export interface ShellLifecycle {
   readonly signal?: AbortSignal
   readonly admission?: AbortController
   readonly log?: ShellLog
+  readonly redact?: Redactor
 }
 
 export function fileLog(logFile: string): ShellLog {
@@ -110,7 +112,9 @@ class ShellAttempt {
   private readonly startedAt = performance.now()
   private exitedAt?: number
   private readonly log: ShellLog
+  private readonly redact: Redactor
   private readonly command: string
+  private pendingLogLine = ''
   private closedNaturally = false
   private settled = false
   private trigger?: CleanupTrigger
@@ -124,9 +128,10 @@ class ShellAttempt {
   ) {
     this.lifecycle = lifecycle
     this.resolve = resolve
-    this.command = command
+    this.redact = lifecycle.redact ?? ((text: string): string => text)
+    this.command = this.redact(command)
     this.log = lifecycle.log ?? ((): void => {})
-    this.log(`\n[${stamp()}] START ${command}\n`)
+    this.log(`\n[${stamp()}] START ${this.command}\n`)
     this.child = spawn('sh', ['-c', command], { cwd: directory, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     this.launchFailed = this.child.pid === undefined
     this.deadlineAt = performance.now() + timeoutSeconds * 1000
@@ -150,7 +155,20 @@ class ShellAttempt {
 
   private append = (chunk: Buffer): void => {
     this.output.append(chunk)
-    this.log(chunk.toString('utf8'))
+    if (this.lifecycle.log !== undefined) this.logCompleteLines(chunk.toString('utf8'))
+  }
+
+  // A secret can be split across chunks, so the log receives whole lines only, each redacted.
+  private logCompleteLines(text: string): void {
+    const lines = (this.pendingLogLine + text).split('\n')
+    this.pendingLogLine = lines.pop() ?? ''
+    if (lines.length > 0) this.log(`${this.redact(lines.join('\n'))}\n`)
+  }
+
+  private flushLogLine(): void {
+    if (this.pendingLogLine === '') return
+    this.log(`${this.redact(this.pendingLogLine)}\n`)
+    this.pendingLogLine = ''
   }
   private appendError = (error: Error): void => this.append(Buffer.from(`${error.message}\n`))
   private observeExit = (): void => {
@@ -172,7 +190,8 @@ class ShellAttempt {
     this.child.off('exit', this.observeExit).off('close', this.onClose).off('error', this.appendError)
     this.child.stdout?.off('data', this.append)
     this.child.stderr?.off('data', this.append)
-    const output = this.output.format(reason === 'shell-cleanup-unconfirmed')
+    const output = this.redact(this.output.format(reason === 'shell-cleanup-unconfirmed'))
+    this.flushLogLine()
     const endedAt = performance.now()
     const waitedMs = this.exitedAt === undefined ? undefined : Math.round(endedAt - this.exitedAt)
     const waited = waitedMs !== undefined && waitedMs >= REPORTED_WAIT_AFTER_EXIT_MS ? { waitedAfterExitMs: waitedMs } : {}

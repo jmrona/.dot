@@ -543,6 +543,9 @@ test('executeImplementWave completes a full wave with a verified task', async ()
   assert.equal(result.status, 'completed')
   assert.equal(result.tasks.T1.state, 'verified')
   assert.equal(output.metadata.status, 'completed')
+  assert.equal(result.safeToContinue, true)
+  assert.deepEqual(result.safetyIssues, [])
+  assert.equal(result.userAction, undefined)
 })
 
 test('executeImplementWave returns identical JSON text as output and content', async () => {
@@ -559,7 +562,11 @@ test('executeImplementWave stops a slow child after childTimeoutSeconds from the
 
   const output = await executeImplementWave(fixture.dependencies, validInput({ childTimeoutSeconds: 0.01 }), rootContext())
 
-  assert.equal(JSON.parse(output.output).tasks.T1.state, 'blocked')
+  const result = JSON.parse(output.output)
+  assert.equal(result.tasks.T1.state, 'blocked')
+  assert.equal(result.safeToContinue, false, JSON.stringify(result.tasks.T1))
+  assert.deepEqual(result.safetyIssues.map((issue: { taskID?: string }) => issue.taskID), ['T1'])
+  assert.match(result.userAction, /idle or stopped/)
 })
 
 test('executeImplementWave writes the wave progress file while a child session runs', async () => {

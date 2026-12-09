@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { addAbortListener } from 'node:events'
 
+import { redactorFor } from './redact.ts'
 import { isShellAdmissionOpen, lastLines, runShellCommand, shellOutcome, type ShellCommandResult, type ShellLifecycle } from './shell-command.ts'
 import type { GateTimingPhase, ShellAttemptPosition, StartTiming, TimingOutcome } from './wave-timings.ts'
 
@@ -45,6 +46,10 @@ const HEAD_ARGS = ['rev-parse', 'HEAD']
 const DIAGNOSTIC_HEAD_ARGS = ['--no-pager', ...HEAD_ARGS]
 const STATUS_ARGS = ['status', '--porcelain', '-uall']
 
+function redactText({ redact }: ShellLifecycle, text: string): string {
+  return redact === undefined ? text : redact(text)
+}
+
 async function runProofCommand(command: string, directory: string, timeoutSeconds: number, lifecycle: ShellLifecycle, startAttempt?: StartTiming<number>): Promise<GateCommandResult | undefined> {
   if (!isShellAdmissionOpen(lifecycle)) return undefined
   let run = await runShellCommand(command, directory, timeoutSeconds, lifecycle, startAttempt?.(1))
@@ -52,7 +57,7 @@ async function runProofCommand(command: string, directory: string, timeoutSecond
     run = await runShellCommand(command, directory, timeoutSeconds, lifecycle, startAttempt?.(2))
   }
   const waited = run.waitedAfterExitMs === undefined ? {} : { waitedAfterExitMs: run.waitedAfterExitMs }
-  const result = { command, exitCode: run.exitCode, outputTail: run.output, ...waited }
+  const result = { command: redactText(lifecycle, command), exitCode: run.exitCode, outputTail: run.output, ...waited }
   return run.reason === undefined ? result : { ...result, reason: run.reason }
 }
 
@@ -61,7 +66,7 @@ async function runCommandRecordingLaunchFailure(command: string, directory: stri
     return await runProofCommand(command, directory, timeoutSeconds, lifecycle, startAttempt)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    return { command, exitCode: null, outputTail: lastLines(message) }
+    return { command: redactText(lifecycle, command), exitCode: null, outputTail: redactText(lifecycle, lastLines(message)) }
   }
 }
 
@@ -103,9 +108,10 @@ export interface ChecksInput extends ShellLifecycle {
 export async function runChecks(input: ChecksInput): Promise<readonly GateCommandResult[]> {
   const results: GateCommandResult[] = []
   const { directory, timeoutSeconds, startAttemptTiming } = input
+  const lifecycle: ChecksInput = { ...input, redact: input.redact ?? redactorFor(directory) }
   for (const [commandIndex, command] of input.commands.entries()) {
     const startAttempt = startAttemptTiming && ((attempt: number) => startAttemptTiming({ attempt, commandIndex }))
-    const result = await runCommandRecordingLaunchFailure(command, directory, timeoutSeconds, input, startAttempt)
+    const result = await runCommandRecordingLaunchFailure(command, directory, timeoutSeconds, lifecycle, startAttempt)
     if (result === undefined) break
     results.push(result)
     if (result.exitCode !== 0) break
@@ -243,7 +249,7 @@ async function ordinaryGit(input: GateInput, commands: readonly GateCommandResul
 }
 
 export async function runGate(input: GateInput): Promise<GateResult> {
-  const lifecycle = { ...input, admission: input.admission ?? new AbortController() }
+  const lifecycle = { ...input, admission: input.admission ?? new AbortController(), redact: input.redact ?? redactorFor(input.directory) }
   const commandCount = input.proofStages?.reduce((total, stage) => total + stage.length, 0) ?? input.proofCommands?.length ?? 0
   const finishShell = commandCount > 0 && isShellAdmissionOpen(lifecycle) ? input.startTiming?.({ phase: 'gate-shell' }) : undefined
   let commands: readonly GateCommandResult[]

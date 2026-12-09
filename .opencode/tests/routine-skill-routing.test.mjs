@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 const root = new URL('../', import.meta.url)
 const config = JSON.parse(readFileSync(new URL('../opencode.json', import.meta.url), 'utf8'))
+const installedRoot = join(homedir(), '.config', 'opencode')
+const runsFromInstalledCopy = fileURLToPath(root).replace(/[\\/]$/, '') === installedRoot
 
 function read(path) {
   return readFileSync(new URL(path, root), 'utf8')
@@ -24,25 +29,38 @@ const routineSkills = [
   'complexity-triage',
 ]
 
-test('retires the old routing plugin and moves v1-format plugins and commands out of the harness', () => {
-  const disabled = new URL('../../opencode-plugins-v1-disabled-2026-10-19/', import.meta.url)
-  for (const path of [
-    'plugins/index.ts',
-    'plugins/compaction',
-    'plugins/session-title-policy',
-    'plugins/temp-session',
-    'commands/temp-session.md',
-    'commands/compaction-preview.md',
-  ]) {
+const retiredPaths = [
+  'plugins/index.ts',
+  'plugins/compaction',
+  'plugins/session-title-policy',
+  'plugins/temp-session',
+  'commands/temp-session.md',
+  'commands/compaction-preview.md',
+]
+
+test('retires the old routing plugin and keeps v1-format plugins and commands out of the harness', () => {
+  for (const path of retiredPaths) {
     assert.equal(existsSync(new URL(path, root)), false, `${path} is out of the harness`)
-    assert.ok(existsSync(new URL(path, disabled)), `${path} is preserved outside the harness`)
   }
   assert.equal(existsSync(new URL('../plugins/skill-model-router', import.meta.url)), false)
+
+  assert.equal(config.model, 'openai/lead')
+  assert.ok(config.providers.openai.models.routine)
+  assert.ok(config.providers.openai.models.easy)
+  assert.ok(config.providers.openai.models.hard)
+  assert.doesNotMatch(JSON.stringify(config), /opencode-subagent-model-alias|skill-model-router/)
+})
+
+// The archives live only on the machine, next to the installed copy, and are not in the repository.
+test('preserves the retired plugins in their archives on the machine', {
+  skip: !runsFromInstalledCopy && 'runs only from the installed copy in ~/.config/opencode',
+}, () => {
+  const disabled = new URL('../../opencode-plugins-v1-disabled-2026-10-19/', import.meta.url)
+  for (const path of retiredPaths) {
+    assert.ok(existsSync(new URL(path, disabled)), `${path} is preserved outside the harness`)
+  }
   assert.equal(existsSync(new URL('../vendor/opencode-subagent-model-alias', import.meta.url)), true)
   const archived = new URL('../vendor/legacy-plugins/skill-model-router/', import.meta.url)
-  for (const name of ['README.md', 'config.json', 'index.ts', 'lib.test.ts', 'lib.ts', 'node_modules']) {
-    assert.ok(existsSync(new URL(name, archived)), `${name} is preserved in the archive`)
-  }
   assert.deepEqual(readdirSync(archived).sort(), [
     'README.md',
     'config.json',
@@ -51,12 +69,6 @@ test('retires the old routing plugin and moves v1-format plugins and commands ou
     'lib.ts',
     'node_modules',
   ])
-
-  assert.equal(config.model, 'openai/lead')
-  assert.ok(config.providers.openai.models.routine)
-  assert.ok(config.providers.openai.models.easy)
-  assert.ok(config.providers.openai.models.hard)
-  assert.doesNotMatch(JSON.stringify(config), /opencode-subagent-model-alias|skill-model-router/)
 })
 
 test('uses native routine dispatch metadata without per-skill overrides', () => {
