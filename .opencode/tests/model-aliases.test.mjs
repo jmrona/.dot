@@ -34,8 +34,8 @@ test('defines routine, easy, lead, hard, review and deep aliases with valid Open
     [models.easy, 'high'],
     [models.lead, 'high'],
     [models.hard, 'high'],
-    [models.review, 'xhigh'],
-    [models.deep, 'max'],
+    [models.review, 'high'],
+    [models.deep, 'xhigh'],
   ])
 
   assert.ok(aliases.every((model) => typeof model.modelID === 'string' && model.modelID.length > 0))
@@ -45,8 +45,10 @@ test('defines routine, easy, lead, hard, review and deep aliases with valid Open
   assert.equal(models.easy.modelID, 'gpt-6.1-terra')
   assert.equal(models.easy.family, 'gpt-terra')
   assert.equal(models.lead.modelID, models.hard.modelID)
-  assert.equal(models.deep.modelID, models.hard.modelID)
-  assert.equal(models.review.modelID, models.hard.modelID)
+  assert.equal(models.review.modelID, 'gpt-6.2-astra')
+  assert.equal(models.review.family, 'gpt-astra')
+  assert.equal(models.deep.modelID, models.review.modelID)
+  assert.notEqual(models.review.modelID, models.hard.modelID)
   assert.equal(models.routine.name, 'Routine work')
   assert.equal(models.easy.name, 'Bounded work')
 
