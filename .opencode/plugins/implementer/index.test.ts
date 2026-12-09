@@ -627,6 +627,28 @@ test('the registered implement_wave tool delegates to executeImplementWave', asy
   assert.equal(output.metadata.status, 'invalid-args')
 })
 
+test('the registered tool serialises cancelled Gate diagnostics with a known HEAD', async (): Promise<void> => {
+  const { dependencies, tools } = createDependencies({ replies: [DONE_REPLY, PASS_REPLY] })
+  const gate: GateResult = {
+    reason: 'cancelled', passed: false, headMoved: true, headSha: 'observed-head',
+    commands: [{ command: 'printf tested', exitCode: 0, outputTail: 'tested' }],
+    changedPaths: null, unattributed: null,
+  }
+  await registerImplementWave(
+    { ...dependencies, runGate: async (): Promise<GateResult> => gate },
+    buildImplementWaveSchemas(Schema as unknown as SchemaModule),
+  )
+
+  const output = await tools[0].execute(decodeRegisteredInput(tools[0], validInput()), rootContext())
+  const result = JSON.parse(output.output)
+
+  assert.equal(result.reason, 'cancelled')
+  assert.deepEqual(result.gate, gate)
+  assert.equal(result.tasks.T1.state, 'reviewed')
+  assert.equal(output.metadata.status, 'aborted')
+  assert.equal(output.content, output.output)
+})
+
 async function registeredToolFor(t: TestContext, replies: FakeApiOptions['replies'] = [DONE_REPLY, PASS_REPLY], wait?: FakeApiOptions['wait']): Promise<{
   tool: ToolDefinition
   directory: string
@@ -1058,9 +1080,14 @@ test('registered child timing marks rejected implementation reports as failures'
 
 test('registered review timing distinguishes a rejected verdict from failed transport', async (t) => {
   const rejected = fenced({ verdict: 'FAIL', findings: ['correct this'] })
+  let isFirstWaitForCorrectionReview = true
   const { tool, baseSha } = await registeredToolFor(
     t, (prompt) => prompt.includes('## Task under review') ? rejected : DONE_REPLY,
-    (id) => id === 'child-4' ? Promise.reject(new Error('review connection lost')) : Promise.resolve(),
+    (id): Promise<void> => {
+      if (id !== 'child-4' || !isFirstWaitForCorrectionReview) return Promise.resolve()
+      isFirstWaitForCorrectionReview = false
+      return Promise.reject(new Error('review connection lost'))
+    },
   )
   const output = await tool.execute(decodeRegisteredInput(tool, validInput({ baseSha, proofCommands: [] })), rootContext())
   const result = JSON.parse(output.output)
@@ -1078,7 +1105,7 @@ test('registered review timing distinguishes a rejected verdict from failed tran
 
 for (const { label, reply, expectedVerdict } of [
   { label: 'an invalid report', reply: fenced({ verdict: 'PASS' }), expectedVerdict: { verdict: 'FAIL', findings: ['The reviewer returned no valid verdict.'] } },
-  { label: 'an unknown verdict', reply: fenced({ verdict: 'UNKNOWN', findings: ['correct this'] }), expectedVerdict: { verdict: 'UNKNOWN', findings: ['correct this'] } },
+  { label: 'an unknown verdict', reply: fenced({ verdict: 'UNKNOWN', findings: ['correct this'] }), expectedVerdict: { verdict: 'FAIL', findings: ['The reviewer returned no valid verdict.'] } },
 ]) {
   test(`registered review timing marks ${label} as a rejected verdict`, async (t): Promise<void> => {
     let reviewCount = 0

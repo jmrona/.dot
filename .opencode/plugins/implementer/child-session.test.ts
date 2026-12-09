@@ -5,8 +5,10 @@ import { createSlotSemaphore, type SlotSemaphore } from '../rate-guard/semaphore
 import {
   createChildSessionRunner,
   extractLastJsonBlock,
+  type ChildObservation,
   type ChildRunSpec,
   type ChildSessionApi,
+  type ChildTerminal,
   type ContextMessage,
 } from './child-session.ts'
 
@@ -246,11 +248,41 @@ test('run returns no hard slot when acquire resolves false', async () => {
   assert.deepEqual(result, { ok: false, reason: 'session-error: no hard slot' })
 })
 
-test('run releases the slot when wait throws', async () => {
+test('run releases the slot after a recovery wait confirms idle', async (t): Promise<void> => {
   const fake = createFakeApi({ failures: { wait: 'boom' } })
+  const firstWait = fake.api.session.wait
+  const idle = Promise.withResolvers<void>()
+  let isFirstWait = true
+  t.mock.method(fake.api.session, 'wait', (input: { sessionID: string }): Promise<unknown> => {
+    if (!isFirstWait) return idle.promise
+    isFirstWait = false
+    return firstWait(input)
+  })
   const { runner, semaphore } = createRunner(fake)
-  await runner.run(specFor({ model: HARD_MODEL }))
-  assert.equal(await semaphore.acquire('next', 'next-call'), true)
+  const running = runner.run(specFor({ model: HARD_MODEL }))
+  const next = semaphore.acquire('next', 'next-call')
+  await immediateCheckpoint()
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), undefined, 'failed wait must not release the slot')
+  idle.resolve()
+
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), true, 'recovery idle proof must release the slot')
+  assert.deepEqual(await running, { ok: false, reason: 'session-error: boom', sessionID: CHILD_ID })
+  semaphore.release()
+})
+
+test('run starts hard cleanup when a wait rejection cannot be formatted', async (t): Promise<void> => {
+  const fake = createFakeApi()
+  let firstWait = true
+  t.mock.method(fake.api.session, 'wait', async (): Promise<void> => {
+    if (!firstWait) return
+    firstWait = false
+    throw Object.create(null)
+  })
+
+  const result = await createRunner(fake).runner.run(specFor({ model: HARD_MODEL }))
+
+  assert.equal(methodsOf(fake.calls).includes('interrupt'), true, 'An unreadable wait rejection must still interrupt the hard child')
+  assert.deepEqual(result, { ok: false, reason: 'session-error: Rejection has no readable message', sessionID: CHILD_ID })
 })
 
 test('run interrupts the child and returns child-timeout when wait exceeds the timeout', async () => {
@@ -303,13 +335,346 @@ for (const trigger of ['timeout', 'cancelled'] as const) {
     interruptReply.reject(new Error('interrupt connection lost'))
     const result = await running
 
-    assert.deepEqual(result, { ok: false, reason: 'session-error: interrupt connection lost', sessionID: CHILD_ID })
+    assert.equal(await Promise.race([nextSlot, immediateCheckpoint()]), undefined, 'interrupt failure is not idle proof')
+    assert.deepEqual(result, { ok: false, reason: trigger === 'timeout' ? 'child-timeout' : 'cancelled', sessionID: CHILD_ID })
     assert.equal(interrupt.mock.callCount(), 1)
-    assert.equal(await Promise.race([nextSlot, immediateCheckpoint()]), true)
-    semaphore.release()
     assert.deepEqual(childOutcomes, [trigger])
   })
 }
+
+test('run reports an unreadable interrupt rejection before the hard cleanup deadline', { timeout: 2000 }, async (t): Promise<void> => {
+  t.mock.method(performance, 'now', (): number => 0)
+  const idle = Promise.withResolvers<void>()
+  const fake = createFakeApi({ waitReply: idle.promise })
+  const interrupt = Promise.withResolvers<void>()
+  const interrupting = Promise.withResolvers<void>()
+  t.mock.method(fake.api.session, 'interrupt', (): Promise<void> => {
+    interrupting.resolve()
+    return interrupt.promise
+  })
+  const user = new AbortController()
+  const observations: ChildObservation[] = []
+  const running = createRunner(fake).runner.run(specFor({
+    model: HARD_MODEL, signal: user.signal,
+    onObservation: (observation): void => { observations.push(observation) },
+  }))
+  try {
+    await immediateCheckpoint()
+    user.abort()
+    await interrupting.promise
+    interrupt.reject(Object.create(null))
+    const checkpoint = new Promise<undefined>((resolve) => process.nextTick(resolve, undefined))
+
+    assert.deepEqual(await Promise.race([running, checkpoint]), {
+      ok: false, reason: 'cancelled', sessionID: CHILD_ID,
+    }, 'An unreadable interrupt rejection must settle cleanup without waiting for its deadline')
+    assert.deepEqual(observations.find(({ kind }) => kind === 'cleanup-unconfirmed'), {
+      kind: 'cleanup-unconfirmed', sessionID: CHILD_ID, trigger: 'cancelled', atMs: 0,
+      interruptError: 'Rejection has no readable message',
+    })
+  } finally {
+    idle.resolve()
+    await running
+  }
+})
+
+test('hard cleanup uses recorded idle when its deadline timer runs before the idle continuation', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const idle = Promise.withResolvers<void>()
+  const fake = createFakeApi({ waitReply: idle.promise })
+  const user = new AbortController()
+  const observations: ChildObservation[] = []
+  const running = createRunner(fake).runner.run(specFor({
+    model: HARD_MODEL, signal: user.signal,
+    onObservation: (observation): void => {
+      observations.push(observation)
+      if (observation.kind !== 'idle') return
+      now = 1000
+      t.mock.timers.tick(1000)
+    },
+  }))
+  await immediateCheckpoint()
+  user.abort()
+  await immediateCheckpoint()
+  assert.equal(observations.some(({ kind }) => kind === 'cleanup-started'), true)
+
+  now = 999
+  idle.resolve()
+  await running
+
+  assert.deepEqual(observations.find(({ kind }) => kind === 'cleanup-confirmed' || kind === 'cleanup-unconfirmed'), {
+    kind: 'cleanup-confirmed', sessionID: CHILD_ID, trigger: 'cancelled', atMs: 999,
+  }, 'The deadline timer must honour idle proof recorded before the deadline')
+})
+
+test('confirmed hard cleanup settles when the standalone child timing callback throws', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(performance, 'now', (): number => 0)
+  const idle = Promise.withResolvers<void>()
+  const fake = createFakeApi({ waitReply: idle.promise })
+  const { runner, semaphore } = createRunner(fake)
+  const user = new AbortController()
+  const timingAttempts: string[] = []
+  const startTiming: NonNullable<ChildRunSpec['startTiming']> = (phase) => (outcome): void => {
+    if (phase !== 'child') return
+    timingAttempts.push(outcome)
+    throw new Error('Cannot record child timing')
+  }
+  const running = runner.run(specFor({ model: HARD_MODEL, signal: user.signal, startTiming }))
+  const next = semaphore.acquire('next', 'next-call')
+  await immediateCheckpoint()
+  user.abort()
+  await immediateCheckpoint()
+  assert.equal(methodsOf(fake.calls).at(-1), 'interrupt')
+  idle.resolve()
+
+  assert.deepEqual(await Promise.race([running, immediateCheckpoint()]),
+    { ok: false, reason: 'cancelled', sessionID: CHILD_ID }, 'A timing callback failure must not leave cleanup pending')
+  assert.deepEqual(timingAttempts, ['cancelled'])
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), true)
+  semaphore.release()
+})
+
+for (const reply of ['acknowledged', 'pending'] as const) {
+  test(`an ${reply === 'pending' ? 'unanswered' : reply} interrupt cannot return the slot before post-acceptance idle`, async (t): Promise<void> => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let now = 0
+    t.mock.method(performance, 'now', (): number => now)
+    const acceptance = Promise.withResolvers<void>()
+    const idle = Promise.withResolvers<void>()
+    const interrupt = Promise.withResolvers<void>()
+    const fake = createFakeApi({ promptReply: acceptance.promise, waitReply: idle.promise })
+    if (reply === 'pending') t.mock.method(fake.api.session, 'interrupt', (): Promise<void> => interrupt.promise)
+    const user = new AbortController()
+    const { runner, semaphore } = createRunner(fake)
+    const running = runner.run(specFor({ model: HARD_MODEL, signal: user.signal }))
+    const next = semaphore.acquire('next', 'next-call')
+    const third = semaphore.acquire('third', 'third-call')
+    await immediateCheckpoint()
+    user.abort()
+    assert.equal(await Promise.race([running, immediateCheckpoint()]), undefined)
+    assert.equal(await Promise.race([next, immediateCheckpoint()]), undefined)
+    assert.equal(methodsOf(fake.calls).includes('wait'), false)
+
+    now = 1001
+    t.mock.timers.tick(1001)
+    const result = await Promise.race([running, immediateCheckpoint()])
+    assert.deepEqual(result, { ok: false, reason: 'cancelled', sessionID: CHILD_ID })
+    acceptance.resolve()
+    await immediateCheckpoint()
+    assert.equal(await Promise.race([next, immediateCheckpoint()]), undefined, 'prompt acceptance is not idle proof')
+    idle.resolve()
+
+    assert.equal(await Promise.race([next, immediateCheckpoint()]), true)
+    assert.equal(await Promise.race([third, immediateCheckpoint()]), undefined, 'late idle must release exactly one slot')
+    assert.deepEqual(await running, result, 'late idle cannot change the returned result')
+    assert.deepEqual(methodsOf(fake.calls).filter((method) => method === 'wait' || method === 'context'), ['wait'])
+    interrupt.resolve()
+    semaphore.release()
+    assert.equal(await third, true)
+    semaphore.release()
+  })
+}
+
+test('a rejected custody-only wait does not retry after late prompt acceptance', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const acceptance = Promise.withResolvers<void>()
+  const idle = Promise.withResolvers<void>()
+  const fake = createFakeApi({ promptReply: acceptance.promise, waitReply: idle.promise })
+  const admission = new AbortController()
+  const { runner, semaphore } = createRunner(fake)
+  let observing = true
+  const running = runner.run(specFor({
+    model: HARD_MODEL, admissionSignal: admission.signal, isObserving: (): boolean => observing,
+  }))
+  const next = semaphore.acquire('next', 'next-call')
+  await immediateCheckpoint()
+  admission.abort()
+  observing = false
+  acceptance.resolve()
+  await immediateCheckpoint()
+  idle.reject(new Error('late wait lost its response'))
+  await immediateCheckpoint()
+  t.mock.timers.tick(6000)
+
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'], 'Custody-only rejection must not interrupt or repeat the wait')
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), undefined, 'A rejected custody wait is not idle proof')
+  assert.deepEqual(await Promise.race([running, immediateCheckpoint()]), { ok: false, reason: 'admission-closed', sessionID: CHILD_ID })
+})
+
+test('late positive custody proof returns exactly one lease without arming a timer', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const timer = t.mock.method(globalThis, 'setTimeout')
+  const acceptance = Promise.withResolvers<void>()
+  const idle = Promise.withResolvers<void>()
+  const fake = createFakeApi({ promptReply: acceptance.promise, waitReply: idle.promise })
+  const admission = new AbortController()
+  const { runner, semaphore } = createRunner(fake)
+  const records: ChildTerminal[] = []
+  const running = runner.run(specFor({
+    model: HARD_MODEL, admissionSignal: admission.signal, isObserving: (): boolean => !admission.signal.aborted,
+    onTerminal: (record): void => { records.push(record) },
+  }))
+  const next = semaphore.acquire('next', 'next-call')
+  const third = semaphore.acquire('third', 'third-call')
+  await immediateCheckpoint()
+  admission.abort()
+  acceptance.resolve()
+  await immediateCheckpoint()
+
+  const result = await running
+  assert.deepEqual(result, { ok: false, reason: 'admission-closed', sessionID: CHILD_ID })
+  assert.equal(timer.mock.callCount(), 0, 'A custody-only wait must not arm a normal timer')
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'])
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), undefined, 'Prompt acceptance is not idle proof')
+  const [terminal] = records
+  idle.resolve()
+
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), true)
+  assert.equal(await Promise.race([third, immediateCheckpoint()]), undefined, 'Proof must release exactly one lease')
+  assert.deepEqual(records, [terminal], 'Late proof cannot publish another terminal record')
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'])
+  semaphore.release()
+  assert.equal(await third, true)
+  semaphore.release()
+})
+
+for (const sessionID of [CHILD_ID, 'different-child'] as const) {
+  test(`a custody-only wait treats absence of ${sessionID} as ${sessionID === CHILD_ID ? 'lease proof' : 'unrelated'}`, async (): Promise<void> => {
+    const acceptance = Promise.withResolvers<void>()
+    const wait = Promise.withResolvers<void>()
+    const fake = createFakeApi({ promptReply: acceptance.promise, waitReply: wait.promise })
+    const { runner, semaphore } = createRunner(fake)
+    const admission = new AbortController()
+    const records: ChildTerminal[] = []
+    const running = runner.run(specFor({
+      model: HARD_MODEL, admissionSignal: admission.signal, isObserving: (): boolean => !admission.signal.aborted,
+      onTerminal: (record): void => { records.push(record) },
+    }))
+    const next = semaphore.acquire('next', 'next-call')
+    const third = semaphore.acquire('third', 'third-call')
+    await immediateCheckpoint()
+    admission.abort()
+    acceptance.resolve()
+    const result = await running
+    const [terminal] = records
+    wait.reject(Object.assign(new Error('Session not found'), { _tag: 'Session.NotFoundError', sessionID }))
+
+    const provesAbsence = sessionID === CHILD_ID
+    assert.equal(await Promise.race([next, immediateCheckpoint()]), provesAbsence ? true : undefined,
+      'Only exact-session absence can return the held lease')
+    assert.equal(await Promise.race([third, immediateCheckpoint()]), undefined)
+    assert.deepEqual(await running, result)
+    assert.deepEqual(records, [terminal])
+    assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'])
+    if (provesAbsence) {
+      semaphore.release()
+      assert.equal(await third, true)
+      semaphore.release()
+    }
+  })
+}
+
+for (const operation of ['prompt', 'wait'] as const) {
+  test(`exact session absence from an active hard ${operation} does not start cleanup`, async (t): Promise<void> => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const fake = createFakeApi()
+    const error = Object.assign(new Error('Session not found'), { _tag: 'Session.NotFoundError', sessionID: CHILD_ID })
+    const call = t.mock.method(fake.api.session, operation, async (): Promise<never> => { throw error })
+    const { runner, semaphore } = createRunner(fake)
+    const running = runner.run(specFor({ model: HARD_MODEL }))
+    const next = semaphore.acquire('next', 'next-call')
+
+    assert.deepEqual(await Promise.race([running, immediateCheckpoint()]),
+      { ok: false, reason: 'session-error: Session not found', sessionID: CHILD_ID },
+      'Exact absence must preserve the phase failure without waiting for cleanup')
+    assert.equal(call.mock.callCount(), 1)
+    assert.equal(methodsOf(fake.calls).includes('interrupt'), false)
+    assert.equal(methodsOf(fake.calls).includes('context'), false)
+    assert.equal(await Promise.race([next, immediateCheckpoint()]), true)
+    semaphore.release()
+  })
+}
+
+test('a hard wait absence wins over cancellation re-entering its idle observer', async (t): Promise<void> => {
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const wait = Promise.withResolvers<void>()
+  const fake = createFakeApi({ waitReply: wait.promise })
+  const { runner } = createRunner(fake)
+  const user = new AbortController()
+  const records: ChildTerminal[] = []
+  const running = runner.run(specFor({
+    model: HARD_MODEL, signal: user.signal,
+    onObservation: ({ kind }): void => {
+      if (kind !== 'idle') return
+      now = 1000
+      user.abort()
+    },
+    onTerminal: (record): void => { records.push(record) },
+  }))
+  await immediateCheckpoint()
+  now = 999
+  wait.reject(Object.assign(new Error('Session not found'), { _tag: 'Session.NotFoundError', sessionID: CHILD_ID }))
+
+  const failure = { ok: false, reason: 'session-error: Session not found', sessionID: CHILD_ID }
+  assert.deepEqual(await running, failure, 'Cancellation re-entering the idle observer must not displace exact absence')
+  assert.deepEqual(records, [{ status: 'fulfilled', value: failure, outcome: 'failure', atMs: 999 }])
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'])
+})
+
+test('cancelled hard cleanup does not retry a wait that proves exact session absence', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(performance, 'now', (): number => 0)
+  const wait = Promise.withResolvers<void>()
+  const fake = createFakeApi({ waitReply: wait.promise })
+  const { runner, semaphore } = createRunner(fake)
+  const user = new AbortController()
+  const running = runner.run(specFor({ model: HARD_MODEL, signal: user.signal }))
+  const next = semaphore.acquire('next', 'next-call')
+  await immediateCheckpoint()
+  user.abort()
+  await immediateCheckpoint()
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait', 'interrupt'])
+  wait.reject(Object.assign(new Error('Session not found'), { _tag: 'Session.NotFoundError', sessionID: CHILD_ID }))
+
+  assert.deepEqual(await Promise.race([running, immediateCheckpoint()]), { ok: false, reason: 'cancelled', sessionID: CHILD_ID })
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait', 'interrupt'], 'Exact absence must satisfy the recovery wait')
+  assert.equal(await Promise.race([next, immediateCheckpoint()]), true)
+  semaphore.release()
+})
+
+test('an already-armed hard timeout keeps its original deadline after the cutoff', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let now = 0
+  t.mock.method(performance, 'now', (): number => now)
+  const idle = Promise.withResolvers<void>()
+  const fake = createFakeApi({ waitReply: idle.promise })
+  const admission = new AbortController()
+  const { runner } = createRunner(fake, HARD_MODEL, 2)
+  let observing = true
+  const running = runner.run(specFor({
+    model: HARD_MODEL, admissionSignal: admission.signal, isObserving: (): boolean => observing,
+  }))
+  await immediateCheckpoint()
+  now = 999
+  t.mock.timers.tick(999)
+  admission.abort()
+  now = 1999
+  observing = false
+  t.mock.timers.tick(1000)
+  await immediateCheckpoint()
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait'], 'Cutoff alone cannot interrupt accepted work')
+
+  now = 2000
+  t.mock.timers.tick(1)
+  await immediateCheckpoint()
+  assert.deepEqual(methodsOf(fake.calls), ['create', 'prompt', 'wait', 'interrupt'], 'The original timeout must still interrupt')
+  idle.resolve()
+  assert.deepEqual(await running, { ok: false, reason: 'child-timeout', sessionID: CHILD_ID })
+})
 
 test('reports the created child session ID before prompting it', async () => {
   const fake = createFakeApi()
@@ -467,6 +832,81 @@ test('closing admission while building the create request prevents session creat
   assert.deepEqual(result, { ok: false, reason: 'admission-closed' })
   assert.equal(release.mock.callCount(), 1, 'a granted slot must be released exactly once')
 })
+
+test('closing admission during hard creation prevents the prompt', async (): Promise<void> => {
+  const creation = Promise.withResolvers<{ id: string }>()
+  const fake = createFakeApi({ createReply: creation.promise })
+  const { runner, semaphore } = createRunner(fake)
+  const admission = new AbortController()
+  const running = runner.run(specFor({ model: HARD_MODEL, admissionSignal: admission.signal }))
+  await immediateCheckpoint()
+  assert.deepEqual(methodsOf(fake.calls), ['create'])
+
+  admission.abort()
+  creation.resolve({ id: CHILD_ID })
+
+  assert.deepEqual(await running, { ok: false, reason: 'admission-closed', sessionID: CHILD_ID })
+  assert.deepEqual(methodsOf(fake.calls), ['create'])
+  assert.equal(await Promise.race([semaphore.acquire('next', 'next-call'), immediateCheckpoint()]), true)
+})
+
+test('closing admission during prompt setup prevents sending work after the slot returns', async (): Promise<void> => {
+  const fake = createFakeApi()
+  const { runner, semaphore } = createRunner(fake)
+  const admission = new AbortController()
+  const spec: ChildRunSpec = {
+    ...specFor({ model: HARD_MODEL, admissionSignal: admission.signal }),
+    get text(): string {
+      admission.abort()
+      return 'do not send after closure'
+    },
+  }
+
+  assert.deepEqual(await runner.run(spec), { ok: false, reason: 'admission-closed', sessionID: CHILD_ID })
+  assert.deepEqual(methodsOf(fake.calls), ['create'])
+  assert.equal(await Promise.race([semaphore.acquire('next', 'next-call'), immediateCheckpoint()]), true)
+})
+
+for (const phase of ['creation', 'reporting'] as const) {
+  test(`closed admission returns a safe hard slot despite pending ${phase}`, async (t): Promise<void> => {
+    const admission = new AbortController()
+    const fake = createFakeApi()
+    const entered = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    if (phase === 'creation') {
+      t.mock.method(fake.api.session, 'create', async (): Promise<{ id: string }> => {
+        entered.resolve()
+        await finish.promise
+        return { id: CHILD_ID }
+      })
+    } else {
+      t.mock.method(fake.api.session, 'context', async (): Promise<readonly ContextMessage[]> => {
+        entered.resolve()
+        await finish.promise
+        return jsonReport({ status: 'DONE' })
+      })
+    }
+    const { runner, semaphore } = createRunner(fake)
+    const running = runner.run(specFor({ model: HARD_MODEL, admissionSignal: admission.signal }))
+    const next = semaphore.acquire('next', 'next-call')
+    try {
+      await entered.promise
+      admission.abort()
+      assert.equal(await Promise.race([next, immediateCheckpoint()]), true, 'a safe slot must return while the RPC is pending')
+      assert.equal(await Promise.race([running, immediateCheckpoint()]), undefined)
+      const third = semaphore.acquire('third', 'third-call')
+      finish.resolve()
+      await running
+      assert.equal(await Promise.race([third, immediateCheckpoint()]), undefined, 'late completion must not release twice')
+      semaphore.release()
+      assert.equal(await third, true)
+    } finally {
+      finish.resolve()
+      await running
+      semaphore.release()
+    }
+  })
+}
 
 test('user cancellation during creation interrupts the child without prompting it', async (): Promise<void> => {
   const creation = Promise.withResolvers<{ id: string }>()

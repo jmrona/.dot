@@ -1,6 +1,6 @@
 export type TimingOutcome = 'success' | 'failure' | 'timeout' | 'cancelled' | 'shell-cleanup-unconfirmed'
 type TimingFailureKind = 'review-verdict'
-export type FinishTiming = (outcome: TimingOutcome, failureKind?: TimingFailureKind) => void
+export type FinishTiming = (outcome: TimingOutcome, failureKind?: TimingFailureKind, atMs?: number) => void
 export type StartTiming<Identity> = (identity: Identity) => FinishTiming
 
 export interface ShellAttemptPosition {
@@ -38,22 +38,27 @@ export interface WaveTimings {
 
 export interface WaveTimingRecorder {
   readonly start: StartTiming<TimingIdentity>
+  wallTime(atMs: number): number
   result(): WaveTimings
 }
 
 export function createWaveTimings(): WaveTimingRecorder {
   const waveStart = performance.now()
+  const wallStart = Date.now()
   const phases: (TimedPhase | undefined)[] = []
   return {
     start(identity: TimingIdentity): FinishTiming {
       const started = performance.now()
       const position = phases.push(undefined) - 1
-      return (outcome, failureKind): void => {
+      return (outcome, failureKind, atMs = performance.now()): void => {
         phases[position] = {
-          ...identity, startMs: started - waveStart, durationMs: performance.now() - started, outcome,
+          ...identity, startMs: started - waveStart, durationMs: atMs - started, outcome,
           ...(failureKind === undefined ? {} : { failureKind }),
         }
       }
+    },
+    wallTime(atMs: number): number {
+      return wallStart + Math.floor(atMs - waveStart)
     },
     result(): WaveTimings {
       return { totalMs: performance.now() - waveStart, phases: phases.filter((phase) => phase !== undefined) }

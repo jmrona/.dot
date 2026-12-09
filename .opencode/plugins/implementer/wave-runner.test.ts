@@ -13,6 +13,7 @@ import { runChecks as runChecksInShell, runGate as runGateInShell } from './gate
 import { startWave } from './progress.ts'
 import type { ProgressRecorder, WaveProgress } from './progress.ts'
 import type { WavePlan } from './wave-plan.ts'
+import { registerCheckDrainCases, registerProgressDrainCases } from './wave-runner-drain.cases.ts'
 import { runWave, SUBAGENT_PREAMBLE } from './wave-runner.ts'
 
 type WaveKind = Extract<WavePlan, { kind: 'wave' }>
@@ -232,6 +233,17 @@ describe('runWave', () => {
     assert.equal(gate.inputs.length, 0)
   })
 
+  for (const verdict of [{ verdict: 'FAIL', findings: null }, { verdict: 'PASS', findings: [42] }]) {
+    it(`rejects a ${verdict.verdict} review without a list of text findings`, async (): Promise<void> => {
+      const malformed: ChildRunResult = { ok: true, sessionID: 'reviewer', value: verdict }
+      const { dependencies, runner } = dependenciesFor([DONE, malformed, DONE, PASS])
+      const result = await runWave(buildPlan(), dependencies).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)))
+
+      assert.equal(result instanceof Error ? result.message : result.tasks.T1.rounds, 1, 'Malformed reviews must require a correction')
+      assert.match(runner.specs[2].text, /The reviewer returned no valid verdict/)
+    })
+  }
+
   it('blocks a task when its implementer returns NEEDS_CONTEXT', async () => {
     const { dependencies } = dependenciesFor([implementerStatus('NEEDS_CONTEXT')])
     const result = await runWave(buildPlan(), dependencies)
@@ -316,6 +328,19 @@ describe('runWave', () => {
     assert.equal(progress.state().gate.state, 'failed')
   })
 
+  it('preserves partial Gate HEAD without replacing its cancellation', async (): Promise<void> => {
+    const gate: GateResult = {
+      reason: 'cancelled', passed: false, headMoved: true, headSha: 'partial-head',
+      commands: [], changedPaths: null, unattributed: null,
+    }
+    const { dependencies } = dependenciesFor([DONE, PASS], gate)
+    const result = await runWave(buildPlan(), dependencies)
+
+    assert.equal(result.reason, 'cancelled')
+    assert.deepEqual(result.gate, gate)
+    assert.equal(result.tasks.T1.state, 'reviewed')
+  })
+
   it('reports gate-failed and records failed progress when the gate does not pass', async () => {
     const { dependencies } = dependenciesFor([DONE, PASS], { ...PASSING_GATE, passed: false })
     const progress = progressRecorder()
@@ -337,6 +362,22 @@ describe('runWave', () => {
     assert.equal(gate.inputs.length, 0)
     assert.equal(progress.state().gate.state, 'skipped')
     assert.equal(progress.removals(), 1)
+  })
+
+  it('keeps cancellation that arrives while reporting a skipped Gate', async (): Promise<void> => {
+    const user = new AbortController()
+    const { dependencies } = dependenciesFor([childFailure('session-error: peer report unavailable')], undefined, user.signal)
+    const progress = progressRecorder()
+    const update: ProgressRecorder['update'] = async (change): Promise<void> => {
+      await progress.recorder.update(change)
+      if (progress.state().gate.state === 'skipped') user.abort()
+    }
+
+    const result = await runWave(buildPlan(), { ...dependencies, progress: { ...progress.recorder, update } })
+
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.reason, 'cancelled')
+    assert.equal(result.tasks.T1.reason, 'session-error: peer report unavailable')
   })
 
   it('retains simultaneous cancellation and HEAD movement on an unsafe Gate abort', async (t) => {
@@ -484,6 +525,20 @@ describe('child prompts', () => {
 })
 
 describe('runWave progress', () => {
+  it('keeps child progress timestamps ordered when the wall clock jumps', async (t): Promise<void> => {
+    t.mock.method(performance, 'now', (): number => 0)
+    let wallTime = 100_000
+    t.mock.method(Date, 'now', (): number => wallTime++)
+    const { dependencies } = dependenciesFor([childFailure('no report')])
+    const progress = progressRecorder()
+
+    await runWave(buildPlan(), { ...dependencies, progress: progress.recorder })
+
+    const [{ startedAt, endedAt }] = progress.state().steps
+    assert.equal(endedAt, 100_000)
+    assert.equal(startedAt, endedAt, 'A child finished at the same monotonic instant must use the same wall timestamp')
+  })
+
   it('records the actual model for each review and implementer step without a hard tier', async () => {
     const plan = buildPlan()
     const task = { ...plan.wave[0], tier: 'easy', agentType: 'stack-specialist' }
@@ -522,6 +577,8 @@ describe('runWave progress', () => {
     assert.equal(progress.state().gate.state, 'passed')
   })
 
+  registerProgressDrainCases({ buildPlan, childFailure, dependenciesFor, progressRecorder, DONE, PASS, PASSING_GATE })
+
   it('removes the progress once and rethrows when runGate throws', async () => {
     const { dependencies } = dependenciesFor([DONE, PASS])
     const progress = progressRecorder()
@@ -529,6 +586,51 @@ describe('runWave progress', () => {
     await assert.rejects(runWave(buildPlan(), { ...dependencies, runGate, progress: progress.recorder }), /gate exploded/)
     assert.equal(progress.removals(), 1)
   })
+
+  it('returns cancellation during progress removal after Gate rejects', async (): Promise<void> => {
+    const user = new AbortController()
+    const { dependencies } = dependenciesFor([DONE, PASS], undefined, user.signal)
+    const removing = Promise.withResolvers<void>()
+    const removed = Promise.withResolvers<void>()
+    const error = new Error('Gate status read failed')
+    const progress: ProgressRecorder = {
+      update: async (): Promise<void> => undefined,
+      remove: (): Promise<void> => { removing.resolve(); return removed.promise },
+    }
+    const runGate = (): Promise<GateResult> => Promise.reject(error)
+    const running = runWave(buildPlan(), { ...dependencies, runGate, progress })
+    const outcome = Promise.allSettled([running]).then(([result]) => result)
+    await removing.promise
+    user.abort()
+    removed.reject(new Error('Progress removal failed'))
+
+    const result = await outcome
+    assert.equal(result.status, 'fulfilled', 'Cancellation during removal must outrank a Gate rejection')
+    assert.equal(result.value.reason, 'cancelled')
+    assert.equal(result.value.gateError, error.message)
+    assert.equal(result.value.gate, null)
+    assert.equal(result.value.tasks.T1.state, 'reviewed')
+  })
+
+  for (const [diagnostic, gate, status] of [
+    ['HEAD movement', { ...PASSING_GATE, passed: false, headMoved: true, headSha: 'new111' }, 'aborted'],
+    ['a failed proof', { ...PASSING_GATE, passed: false, commands: [{ command: 'npm test', exitCode: 1, outputTail: 'proof failed' }] }, 'gate-failed'],
+  ] as const) {
+    it(`retains the Gate result for ${diagnostic} when progress removal rejects`, async (): Promise<void> => {
+      const { dependencies } = dependenciesFor([DONE, PASS], gate)
+      const progress: ProgressRecorder = {
+        update: async (): Promise<void> => undefined,
+        remove: (): Promise<void> => Promise.reject(new Error('Progress removal failed')),
+      }
+
+      const [result] = await Promise.allSettled([runWave(buildPlan(), { ...dependencies, progress })])
+      assert.equal(result.status, 'fulfilled', 'A progress removal error must not mask a failed Gate result')
+      assert.equal(result.value.status, status)
+      assert.equal(result.value.gate, gate)
+      assert.equal(result.value.tasks.T1.state, 'reviewed')
+      if (gate.headMoved) assert.match(result.value.reason ?? '', new RegExp(`HEAD moved from ${BASE_SHA} to ${gate.headSha}`))
+    })
+  }
 })
 
 function checkResults(...exitCodes: Array<number | null>): GateCommandResult[] {
@@ -552,6 +654,8 @@ function planWithChecks(checks: readonly string[] = ['node --test tests/T1.test.
 }
 
 describe('runWave task checks', () => {
+  registerCheckDrainCases({ buildPlan, childFailure, dependenciesFor, progressRecorder, DONE, PASS, repository, checkResults })
+
   it('returns an unsafe peer abort after a task check fails to launch', async (t) => {
     const repo = repository((cleanup) => t.after(cleanup))
     const plan = buildPlan(['invalid', 'unsafe'])

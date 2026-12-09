@@ -15,10 +15,12 @@ export interface EvidenceInput {
   readonly writes: readonly string[]
   readonly timeoutSeconds: number
   readonly signal?: AbortSignal
+  readonly canStartOperation?: () => boolean
 }
 
 interface Collection {
   readonly signal: AbortSignal
+  readonly canStartOperation: EvidenceInput['canStartOperation']
   remainingBytes: number
   filterOverrides: readonly string[]
 }
@@ -55,7 +57,7 @@ async function withDeadline(input: EvidenceInput, collect: (collection: Collecti
   try {
     signal.throwIfAborted()
     const evidence = await Promise.race([
-      collect({ signal, remainingBytes: MAX_EVIDENCE_BYTES, filterOverrides: [] }), aborted.promise,
+      collect({ signal, canStartOperation: input.canStartOperation, remainingBytes: MAX_EVIDENCE_BYTES, filterOverrides: [] }), aborted.promise,
     ])
     if (performance.now() >= deadline) throw error
     return evidence
@@ -87,10 +89,17 @@ function decodeOutput(output: Buffer): string {
   }
 }
 
-async function git(collection: Collection, directory: string, args: readonly string[], kind: OutputKind = 'metadata'): Promise<string> {
+function requireOperationAdmission(collection: Collection): void {
   collection.signal.throwIfAborted()
+  if (collection.canStartOperation?.() === false) {
+    throw new Error('Review evidence collection stopped at the wave drain cutoff.')
+  }
+}
+
+async function git(collection: Collection, directory: string, args: readonly string[], kind: OutputKind = 'metadata'): Promise<string> {
   const countsTowardsLimit = kind !== 'metadata'
   const flags = ['--no-pager', '--literal-pathspecs', '-c', 'core.fsmonitor=false', ...collection.filterOverrides]
+  requireOperationAdmission(collection)
   const result = await runGit('git', [...flags, ...args], {
     cwd: directory, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' },
     encoding: 'buffer', maxBuffer: countsTowardsLimit ? collection.remainingBytes : MAX_EVIDENCE_BYTES,
@@ -151,6 +160,7 @@ async function validateParents(collection: Collection, directory: string, path: 
     collection.signal.throwIfAborted()
     parent = posix.join(parent, part)
     if (checked.has(parent)) continue
+    requireOperationAdmission(collection)
     const status = await lstat(posix.join(directory, parent)).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined
       throw error
@@ -177,7 +187,7 @@ async function validateTrackedParents(collection: Collection, directory: string,
 
 async function untrackedPatch(collection: Collection, directory: string, path: string): Promise<string> {
   await validateParents(collection, directory, path)
-  collection.signal.throwIfAborted()
+  requireOperationAdmission(collection)
   const status = await lstat(posix.join(directory, requireEvidencePath(path)))
   if (!status.isFile() && !status.isSymbolicLink()) {
     throw new Error(`Unsupported untracked path ${JSON.stringify(path)}. Narrow writes to ordinary files and symlinks.`)
