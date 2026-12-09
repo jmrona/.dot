@@ -1283,6 +1283,7 @@ test('the registered tool preserves an unsafe check abort when concerns exceed t
   assert.equal(output.metadata.status, 'aborted')
   assert.equal(output.content, output.output)
   assert.equal(result.status, 'aborted')
+  assert.equal(result.rootAgentSwitch, 'already-build')
   assert.equal(result.reason, 'shell-cleanup-unconfirmed')
   assert.equal(result.gate, null)
   assert.equal(result.tasks.T1.checks[0].passed, false)
