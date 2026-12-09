@@ -140,17 +140,17 @@
 					}
 				},
 				"review": {
-					"modelID": "gpt-6.2-sol",
+					"modelID": "gpt-6.2-astra",
 					"name": "Final feature review",
-					"family": "gpt-sol",
+					"family": "gpt-astra",
 					"package": "@opencode/ai/providers/openai",
 					"settings": {
-						"reasoningEffort": "xhigh",
+						"reasoningEffort": "high",
 						"reasoningSummary": "auto",
 						"include": ["reasoning.encrypted_content"]
 					},
 					"cost": [
-						{ "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
+						{ "input": 8, "output": 40, "cache": { "read": 0.4, "write": 10 } },
 						{
 							"tier": { "type": "context", "size": 272000 },
 							"input": 4,
@@ -167,17 +167,17 @@
 					}
 				},
 				"deep": {
-					"modelID": "gpt-6.2-sol",
+					"modelID": "gpt-6.2-astra",
 					"name": "Deep planning",
-					"family": "gpt-sol",
+					"family": "gpt-astra",
 					"package": "@opencode/ai/providers/openai",
 					"settings": {
-						"reasoningEffort": "max",
+						"reasoningEffort": "xhigh",
 						"reasoningSummary": "auto",
 						"include": ["reasoning.encrypted_content"]
 					},
 					"cost": [
-						{ "input": 2, "output": 10, "cache": { "read": 0.1, "write": 2.5 } },
+						{ "input": 8, "output": 40, "cache": { "read": 0.4, "write": 10 } },
 						{
 							"tier": { "type": "context", "size": 272000 },
 							"input": 4,

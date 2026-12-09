@@ -8,7 +8,7 @@
     "sidebar": "auto",
     "scrollbar": false,
     "thinking": "show",
-    "verbosity": "medium"
+    "verbosity": "low"
   },
   "animations": true,
   "prompt": {
