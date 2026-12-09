@@ -786,17 +786,18 @@ export function registerCheckDrainCases({ buildPlan, childFailure, dependenciesF
       const events: string[] = []
       const reviewPrompts: string[] = []
       let children = 0
+      let replies = 0
       const api: ChildSessionApi = { session: {
         create: async () => ({ id: `child-${children++}` }),
         prompt: async ({ sessionID, text }) => {
           events.push(`prompt:${sessionID}`)
-          if (sessionID === 'child-1' || sessionID === 'child-3') reviewPrompts.push(text)
+          if (sessionID === 'child-1' || sessionID === 'child-2') reviewPrompts.push(text)
         },
         wait: async () => undefined,
         interrupt: async () => assert.fail('An idle reviewer must not be interrupted'),
         context: async ({ sessionID }) => {
-          if (sessionID === 'child-3') { reportStarted.resolve(); return reply.promise }
-          const report = reports[Number(sessionID.slice('child-'.length))]
+          if (sessionID === 'child-2') { reportStarted.resolve(); return reply.promise }
+          const report = reports[replies++]
           return [{ type: 'assistant', content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify(report)}\n\`\`\`` }] }]
         },
       } }
@@ -822,7 +823,7 @@ export function registerCheckDrainCases({ buildPlan, childFailure, dependenciesF
         } }] }])
 
         const result = await running
-        const expectedEvents = ['prompt:child-0', 'check:current-check', 'prompt:child-1', 'prompt:child-2', 'check:current-check', 'prompt:child-3']
+        const expectedEvents = ['prompt:child-0', 'check:current-check', 'prompt:child-1', 'prompt:child-0', 'check:current-check', 'prompt:child-2']
         if (mode === 'open') expectedEvents.push('gate')
         assert.deepEqual(events, expectedEvents)
         assert.deepEqual(result.tasks.T1.reviews, [firstFail, finalReview], 'The correction verdict must not replace the first verdict')

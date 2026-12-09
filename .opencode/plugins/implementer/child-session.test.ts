@@ -108,6 +108,30 @@ test('run prompts then waits for the created child', async () => {
   ])
 })
 
+test('run continues an existing child session without creating one', async () => {
+  const fake = createFakeApi()
+  const created: string[] = []
+  const result = await createRunner(fake).runner.run(specFor({ resumeSessionID: 'earlier', onSessionCreated: (id) => created.push(id) }))
+  assert.deepEqual(methodsOf(fake.calls), ['prompt', 'wait', 'context'])
+  assert.deepEqual(fake.calls[0], { method: 'prompt', args: { sessionID: 'earlier', text: 'do the task' } })
+  assert.deepEqual(created, ['earlier'])
+  assert.deepEqual(result, { ok: true, value: { status: 'DONE' }, sessionID: 'earlier' })
+})
+
+test('run holds a hard slot while it continues an existing child session', async () => {
+  const fake = createFakeApi()
+  const { runner, semaphore } = createRunner(fake)
+  const holder = await semaphore.acquire('other', 'other-call')
+  assert.equal(holder, true)
+  const pending = runner.run(specFor({ model: HARD_MODEL, resumeSessionID: 'earlier' }))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(fake.calls, [], 'A continued hard child must wait for a slot like a new one')
+  semaphore.release()
+  const result = await pending
+  assert.equal(result.ok, true)
+  assert.deepEqual(methodsOf(fake.calls), ['prompt', 'wait', 'context'])
+})
+
 test('run returns the object parsed from the last assistant message', async () => {
   const context = [reportMessage('```json\n{"status":"old"}\n```'), reportMessage('```json\n{"status":"DONE"}\n```'), { type: 'idle' }]
   const result = await createRunner(createFakeApi({ context })).runner.run(specFor())

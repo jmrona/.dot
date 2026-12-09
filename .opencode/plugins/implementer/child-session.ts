@@ -29,6 +29,8 @@ export interface ChildRunSpec {
   readonly text: string
   readonly requiredFields: readonly string[]
   readonly slotKey: string
+  /** Continue this existing child session instead of creating one. Its agent and model stay as created. */
+  readonly resumeSessionID?: string
   readonly signal?: AbortSignal
   readonly admissionSignal?: AbortSignal
   readonly onSessionCreated?: (sessionID: string) => void
@@ -563,7 +565,7 @@ async function runChild(
     terminal.startTiming()
     const afterTiming = admissionFailure(spec)
     if (afterTiming) return terminal.finish(afterTiming)
-    sessionID = (await dependencies.api.session.create(input)).id
+    sessionID = spec.resumeSessionID ?? (await dependencies.api.session.create(input)).id
     return await runCreatedChild(dependencies, spec, sessionID, terminal, custody)
   } catch (error) {
     return terminal.sessionFailure(error, sessionID)

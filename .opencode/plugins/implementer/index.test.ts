@@ -1092,7 +1092,7 @@ test('registered review timing distinguishes a rejected verdict from failed tran
   const { tool, baseSha } = await registeredToolFor(
     t, (prompt) => prompt.includes('## Task under review') ? rejected : DONE_REPLY,
     (id): Promise<void> => {
-      if (id !== 'child-4' || !isFirstWaitForCorrectionReview) return Promise.resolve()
+      if (id !== 'child-3' || !isFirstWaitForCorrectionReview) return Promise.resolve()
       isFirstWaitForCorrectionReview = false
       return Promise.reject(new Error('review connection lost'))
     },

@@ -101,9 +101,36 @@ Review prompt:
 
     **Verify by reading code, not by trusting the report.**
 
+    ## Severity: Blocking Findings and Notes
+
+    Sort every issue into one of two lists.
+
+    A **finding** is blocking. Report an issue as a finding only when one of these holds:
+    - It breaks or misses an acceptance criterion.
+    - It breaks existing behaviour, or the new behaviour is wrong for an input the task covers.
+    - A test asserts the wrong thing, or the task's main behaviour has no test at all.
+    - It is a security or data-loss risk.
+
+    A **note** is everything else: naming, style, structure, file size, extra edge cases
+    the task does not name, extra tests that would be nice, and suggestions. Notes never
+    fail a review. The user sees them at the checkpoint.
+
+    ## Evidence
+
+    The tool runs the task checks and the wave gate itself, and tells you which task checks
+    passed. Do not ask for command output, RED or GREEN logs, or other TDD evidence, and never
+    report missing evidence as a finding. Judge the code and the tests you can read.
+
+    ## Correction Rounds
+
+    When the prompt lists earlier review rounds, check each earlier finding first. Report it
+    again only if it is still unresolved. Add a new finding only if it is blocking and the
+    correction introduced it, or if it breaks an acceptance criterion. Put every other new
+    observation in notes. Do not search for a fresh set of issues in each round.
+
     ## Report
 
-    - [PASS] Approved (spec compliant and quality acceptable)
-    - [FAIL] Issues found: [list specifically, with file:line references, categorised
-      as spec compliance or code quality issues]
+    - [PASS] Approved: no blocking findings. List any notes.
+    - [FAIL] Blocking findings: [list each one with a file:line reference, categorised
+      as spec compliance or code quality]. List any notes separately.
 ```

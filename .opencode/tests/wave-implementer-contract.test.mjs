@@ -10,6 +10,7 @@ function read(path) {
 
 const implementer = () => read('skills/subagent-driven-development/implementer-prompt.md')
 const reviewer = () => read('skills/subagent-driven-development/reviewer-prompt.md')
+const skill = () => read('skills/subagent-driven-development/SKILL.md')
 
 test('implementer prompt names the BLOCKED_BY_SIBLING status', () => {
   assert.match(implementer(), /BLOCKED_BY_SIBLING/)
@@ -172,4 +173,38 @@ test('implementer prompt does not name a verification gate', () => {
 
 test('implementer prompt names the wave gate as the place that checks evidence', () => {
   assert.match(implementer(), /check this in the wave gate/)
+})
+
+test('reviewer prompt fails a task only for blocking findings and keeps the rest as notes', () => {
+  const prompt = reviewer()
+  assert.match(prompt, /A \*\*finding\*\* is blocking/)
+  assert.match(prompt, /breaks or misses an acceptance criterion/)
+  assert.match(prompt, /A \*\*note\*\* is everything else/)
+  assert.match(prompt, /Notes never\s+fail a review/)
+  assert.match(prompt, /\[PASS\] Approved: no blocking findings/)
+})
+
+test('reviewer prompt never fails a task for missing command output or TDD evidence', () => {
+  assert.match(reviewer(), /Do not ask for command output, RED or GREEN logs, or other TDD evidence, and never\s+report missing evidence as a finding/)
+})
+
+test('reviewer prompt checks earlier findings first in a correction round', () => {
+  const prompt = reviewer()
+  assert.match(prompt, /check each earlier finding first/)
+  assert.match(prompt, /Do not search for a fresh set of issues in each round/)
+})
+
+test('skill does not recommend relaunching a stopped task unchanged', () => {
+  const body = skill()
+  const rule = body.slice(body.indexOf('- `stopped` task:'), body.indexOf('- `gate-failed`:'))
+  assert.match(rule, /Do not offer to relaunch the same task unchanged, and do not recommend it/)
+  assert.match(rule, /Split the task into smaller tasks/)
+  assert.match(rule, /Relaunch the same task at most once per session, only when the user asks for it/)
+})
+
+test('skill says corrections continue the implementer session and reviews carry notes', () => {
+  const body = skill()
+  assert.match(body, /A correction continues the implementer's own session/)
+  assert.match(body, /optional `notes`/)
+  assert.match(body, /the `notes` of its reviews/)
 })

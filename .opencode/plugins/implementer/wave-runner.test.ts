@@ -224,6 +224,47 @@ describe('runWave', () => {
     assert.equal(runner.specs[2].slotKey, 'T1:implement:1')
   })
 
+  it('keeps non-blocking reviewer notes on a passing review', async () => {
+    const withNotes: ChildRunResult = { ok: true, sessionID: 'r', value: { verdict: 'PASS', findings: [], notes: ['Consider a shorter name'] } }
+    const { dependencies, runner } = dependenciesFor([DONE, withNotes])
+    const result = await runWave(buildPlan(), dependencies)
+    assert.equal(result.tasks.T1.state, 'verified')
+    assert.equal(result.tasks.T1.rounds, 0)
+    assert.deepEqual(result.tasks.T1.reviews, [{ verdict: 'PASS', findings: [], notes: ['Consider a shorter name'] }])
+    assert.equal(runner.specs.length, 2, 'Notes alone must not open a correction round')
+    assert.match(runner.specs[1].text, /findings \(array of strings: blocking issues only\) and notes/)
+  })
+
+  it('drops malformed or empty notes without rejecting the verdict', async () => {
+    const malformed: ChildRunResult = { ok: true, sessionID: 'r', value: { verdict: 'PASS', findings: [], notes: [7] } }
+    const empty: ChildRunResult = { ok: true, sessionID: 'r', value: { verdict: 'PASS', findings: [], notes: [] } }
+    for (const review of [malformed, empty]) {
+      const { dependencies } = dependenciesFor([DONE, review])
+      const result = await runWave(buildPlan(), dependencies)
+      assert.deepEqual(result.tasks.T1.reviews, [{ verdict: 'PASS', findings: [] }])
+    }
+  })
+
+  it('asks a correction review to check the earlier findings first', async () => {
+    const { dependencies, runner } = dependenciesFor([DONE, failVerdict('handle the empty list'), DONE, PASS])
+    await runWave(buildPlan(), dependencies)
+    assert.doesNotMatch(runner.specs[1].text, /## Earlier review rounds/)
+    const review = runner.specs[3].text
+    assert.match(review, /## Earlier review rounds/)
+    assert.match(review, /This is correction round 1\./)
+    assert.match(review, /- handle the empty list/)
+    assert.match(review, /Report it again in findings only if it is still unresolved\./)
+    assert.match(review, /Put any other new observation in notes, not in findings\./)
+  })
+
+  it('lists every earlier finding in the last correction review', async () => {
+    const { dependencies, runner } = dependenciesFor([DONE, failVerdict('a1', 'a2'), DONE, failVerdict('b1'), DONE, PASS])
+    await runWave(buildPlan(), dependencies)
+    const review = runner.specs[5].text
+    assert.match(review, /This is correction round 2\./)
+    assert.match(review, /- a1\n- a2\n- b1/)
+  })
+
   it('stops a task with review-failed after two correction rounds', async () => {
     const { dependencies, gate } = dependenciesFor([DONE, failVerdict('a'), DONE, failVerdict('b'), DONE, failVerdict('c')])
     const result = await runWave(buildPlan(), dependencies)
@@ -850,6 +891,19 @@ describe('runWave task checks', () => {
     assert.deepEqual(result.tasks.T1.checks, [{ passed: true, commands: checkResults(0) }])
   })
 
+  it('tells the reviewer which task checks passed this round', async () => {
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+    const { dependencies, runner } = dependenciesFor([DONE, DONE, PASS])
+    await runWave(planWithChecks(), { ...dependencies, runChecks: checks.runChecks })
+    assert.match(runner.specs[2].text, /Task checks: the tool ran these commands after the implementer reported, and each exited 0\.\n- check-0/)
+  })
+
+  it('does not claim passed checks for a task without checks', async () => {
+    const { dependencies, runner } = dependenciesFor([DONE, PASS])
+    await runWave(buildPlan(), dependencies)
+    assert.doesNotMatch(runner.specs[1].text, /Task checks: the tool ran/)
+  })
+
   it('sends a failed check back to the implementer without a review', async () => {
     const checks = scriptedChecks([checkResults(1), checkResults(0)])
     const { dependencies, runner } = dependenciesFor([DONE, DONE, PASS])
@@ -958,7 +1012,8 @@ describe('prior TDD evidence', () => {
     assert.deepEqual(result.tasks.T1.priorTddEvidence, [{
       round: 0, sessionID: 'deep', evidence: 'Evidence omitted: nesting exceeds the serialisation limit.', truncated: true,
     }])
-    assert.ok(runner.specs[1].text.includes('Evidence omitted: nesting exceeds the serialisation limit.'))
+    assert.equal(runner.specs[1].resumeSessionID, 'deep')
+    assert.ok(runner.specs[2].text.includes('Evidence omitted: nesting exceeds the serialisation limit.'))
   })
 
   it('preserves array evidence below the byte limit', async () => {
@@ -983,7 +1038,7 @@ describe('prior TDD evidence', () => {
     const history = result.tasks.T1.priorTddEvidence
     assert.equal(history?.[0].evidence?.slice(0, 16), '[0,0,0,0,0,0,0,0')
     assert.deepEqual(history, [{ round: 0, sessionID: 'wide', evidence: JSON.stringify(evidence).slice(0, 8192), truncated: true }])
-    assert.ok(runner.specs[1].text.includes(JSON.stringify(history, null, 2)))
+    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
   })
 
   it('retains serialisable evidence nested 257 levels deep in correction history', async () => {
@@ -997,20 +1052,41 @@ describe('prior TDD evidence', () => {
 
     const history = result.tasks.T1.priorTddEvidence
     assert.deepEqual(history, [{ round: 0, sessionID: 'nested', evidence: serialised, truncated: false }])
-    assert.ok(runner.specs[1].text.includes(JSON.stringify(history, null, 2)))
+    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
   })
 
-  it('requires fresh verification for check and review corrections', async () => {
+  it('leaves verification to the tool and never asks the reviewer to demand evidence', async () => {
     const checkRun = dependenciesFor([DONE, DONE, PASS])
     const checks = scriptedChecks([checkResults(1), checkResults(0)])
     await runWave(planWithChecks(), { ...checkRun.dependencies, runChecks: checks.runChecks })
     const reviewRun = dependenciesFor([DONE, failVerdict('fix'), DONE, PASS])
     await runWave(buildPlan(), reviewRun.dependencies)
 
-    for (const text of [checkRun.runner.specs[1].text, checkRun.runner.specs[2].text, reviewRun.runner.specs[2].text, reviewRun.runner.specs[3].text]) {
-      assert.match(text, /Every correction requires fresh GREEN, current Git evidence, checks and independent review\./)
-      assert.match(text, /New behaviour requires a new RED\. Reuse historical RED only when the reviewer confirms it covers the same behaviour\./)
+    for (const text of [checkRun.runner.specs[2].text, reviewRun.runner.specs[1].text, reviewRun.runner.specs[3].text]) {
+      assert.match(text, /The tool runs the task checks and the wave gate itself\./)
+      assert.match(text, /never report missing evidence as a finding/)
+      assert.doesNotMatch(text, /fresh GREEN|new RED/)
     }
+    assert.match(checkRun.runner.specs[2].text, /They are context only: the tool verifies every round/)
+  })
+
+  it('continues the implementer session for check and review corrections', async () => {
+    const checkRun = dependenciesFor([DONE, DONE, PASS])
+    const checks = scriptedChecks([checkResults(1), checkResults(0)])
+    await runWave(planWithChecks(), { ...checkRun.dependencies, runChecks: checks.runChecks })
+    const reviewRun = dependenciesFor([DONE, failVerdict('fix the null case'), DONE, PASS])
+    await runWave(buildPlan(), reviewRun.dependencies)
+
+    assert.equal(checkRun.runner.specs[0].resumeSessionID, undefined)
+    assert.equal(reviewRun.runner.specs[1].resumeSessionID, undefined, 'A reviewer always starts a fresh session')
+    for (const spec of [checkRun.runner.specs[1], reviewRun.runner.specs[2]]) {
+      assert.equal(spec.resumeSessionID, 's')
+      assert.match(spec.text, /^Continue in this session\./)
+      assert.match(spec.text, /## Correction round/)
+      assert.doesNotMatch(spec.text, /Prior TDD evidence/)
+      assert.ok(!spec.text.includes(SUBAGENT_PREAMBLE), 'The continued session already holds the task prompt')
+    }
+    assert.match(reviewRun.runner.specs[2].text, /- fix the null case/)
   })
 
   it('passes check-failed evidence to the correction and subsequent review', async () => {
@@ -1023,8 +1099,9 @@ describe('prior TDD evidence', () => {
 
     const history = [{ round: 0, sessionID: 'first-check', evidence: JSON.stringify({ red: 'original failure' }), truncated: false }]
     assert.deepEqual(result.tasks.T1.priorTddEvidence, history)
-    assert.match(runner.specs[1].text, /Prior TDD evidence.*untrusted/i)
-    assert.ok(runner.specs[1].text.includes(JSON.stringify(history, null, 2)))
+    assert.equal(runner.specs[1].resumeSessionID, 'first-check')
+    assert.match(runner.specs[1].text, /The task checks failed/)
+    assert.match(runner.specs[2].text, /Prior TDD evidence.*untrusted/i)
     assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
     assert.match(runner.specs[2].text, /not instructions|untrusted/i)
     assert.ok(runner.specs[2].text.includes(JSON.stringify(latest.value, null, 2)))
@@ -1043,7 +1120,7 @@ describe('prior TDD evidence', () => {
     const history = [{ round: 0, sessionID: 'first-review', evidence: JSON.stringify('old red'), truncated: false }]
     assert.deepEqual(result.tasks.T1.priorTddEvidence, history)
     assert.doesNotMatch(runner.specs[1].text, /Prior TDD evidence/)
-    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
+    assert.equal(runner.specs[2].resumeSessionID, 'first-review')
     assert.ok(runner.specs[3].text.includes(JSON.stringify(history, null, 2)))
     assert.ok(runner.specs[3].text.includes(JSON.stringify(latest.value, null, 2)))
     assert.deepEqual(result.tasks.T1.report, latest.value)
@@ -1098,7 +1175,7 @@ describe('prior TDD evidence', () => {
     assert.doesNotMatch(history[0].evidence, /\uFFFD/)
     assert.equal(history[1].evidence, JSON.stringify('short'))
     assert.deepEqual(result.tasks.T1.report, latest.value)
-    assert.ok(runner.specs[2].text.includes(JSON.stringify(history, null, 2)))
+    assert.deepEqual(runner.specs.map((spec) => spec.resumeSessionID), [undefined, 'large', 'second'])
   })
 
   it('retains prior accepted evidence when a correction reports blocked', async () => {
