@@ -550,13 +550,24 @@ function reviewDecision(result: ChildRunResult): ReviewStep {
   if (result.ok) {
     const { verdict, findings, notes } = result.value
     if ((verdict === 'PASS' || verdict === 'FAIL') && isStringList(findings)) {
-      const kept = isStringList(notes) && notes.length > 0 ? { notes } : {}
-      return { verdict: { verdict, findings, ...kept } }
+      return { verdict: normaliseVerdict(verdict, findings, isStringList(notes) ? notes : []) }
     }
     return { verdict: NO_VALID_VERDICT }
   }
   if (result.reason === 'invalid-report') return { verdict: NO_VALID_VERDICT }
   return { failure: result.reason }
+}
+
+const NON_BLOCKING_FINDING = /^\s*(?:\[\s*(?:P[3-9]|low|minor|nit)\s*\]|(?:P[3-9]|low|minor|nit)\s*[:\-]|NEEDS_CONTEXT\b)/i
+
+// The reviewer labels its own severity. A finding it marks low priority, or a request for more context,
+// never blocks a task: it moves to notes, and a FAIL with no blocking finding left becomes a PASS.
+function normaliseVerdict(verdict: 'PASS' | 'FAIL', findings: readonly string[], notes: readonly string[]): ReviewVerdict {
+  const blocking = findings.filter((finding) => !NON_BLOCKING_FINDING.test(finding))
+  const moved = findings.filter((finding) => NON_BLOCKING_FINDING.test(finding))
+  const allNotes = [...notes, ...moved]
+  const decided = verdict === 'FAIL' && blocking.length === 0 && moved.length > 0 ? 'PASS' : verdict
+  return { verdict: decided, findings: blocking, ...(allNotes.length > 0 ? { notes: allNotes } : {}) }
 }
 
 function isStringList(value: unknown): value is string[] {

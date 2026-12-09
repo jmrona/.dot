@@ -337,7 +337,8 @@ export function claudeCanary({ claudeDir, environment = process.env }) {
   return parseClaudeCanaryOutput(result.stdout, path.join(claudeDir, 'mods', 'git-guard'))
 }
 
-const USAGE = 'Usage: node lab/promote.mjs [--apply | --restore <stamp>]'
+const USAGE = 'Usage: node lab/promote.mjs [--apply] [--only claude|opencode] | --restore <stamp>'
+const TARGET_NAMES = ['claude', 'opencode']
 
 function buildRealTargets(repoDir, homeDir) {
   return [
@@ -348,16 +349,28 @@ function buildRealTargets(repoDir, homeDir) {
 
 function buildRealCanaries(repoDir, homeDir) {
   return [
-    async () => claudeCanary({ claudeDir: path.join(homeDir, '.claude') }),
-    async () => opencodeCanary({
+    { target: 'claude', run: async () => claudeCanary({ claudeDir: path.join(homeDir, '.claude') }) },
+    { target: 'opencode', run: async () => opencodeCanary({
       repoTestsDir: path.join(repoDir, '.opencode', 'tests'),
       targetTestsDir: path.join(homeDir, '.config', 'opencode', 'tests'),
-    }),
+    }) },
   ]
 }
 
-function printPreview(repoDir, homeDir) {
-  console.log(formatPreview(buildRealTargets(repoDir, homeDir).map(previewTarget)))
+export function selectTargets(items, only, nameOf = (item) => item.name) {
+  return only === undefined ? items : items.filter((item) => nameOf(item) === only)
+}
+
+function selectedTargets(repoDir, homeDir, only) {
+  return selectTargets(buildRealTargets(repoDir, homeDir), only)
+}
+
+function selectedCanaries(repoDir, homeDir, only) {
+  return selectTargets(buildRealCanaries(repoDir, homeDir), only, (canary) => canary.target).map((canary) => canary.run)
+}
+
+function printPreview(repoDir, homeDir, only) {
+  console.log(formatPreview(selectedTargets(repoDir, homeDir, only).map(previewTarget)))
 }
 
 function printProblems(problems) {
@@ -365,10 +378,10 @@ function printProblems(problems) {
   return 1
 }
 
-function runPreview(repoDir, homeDir) {
-  const problems = runPreflight(repoDir)
+function runPreview(repoDir, homeDir, only, preflight) {
+  const problems = preflight(repoDir)
   if (problems.length > 0) return printProblems(problems)
-  printPreview(repoDir, homeDir)
+  printPreview(repoDir, homeDir, only)
   return 0
 }
 
@@ -380,16 +393,16 @@ export function formatPromotionFailure(outcome, stamp) {
   return lines.join('\n')
 }
 
-async function runApply(repoDir, homeDir) {
-  const problems = runPreflight(repoDir)
+async function runApply(repoDir, homeDir, only, preflight) {
+  const problems = preflight(repoDir)
   if (problems.length > 0) return printProblems(problems)
-  printPreview(repoDir, homeDir)
+  printPreview(repoDir, homeDir, only)
   const stamp = formatStamp(new Date())
   const outcome = await promote({
-    targets: buildRealTargets(repoDir, homeDir),
+    targets: selectedTargets(repoDir, homeDir, only),
     backupRoot: path.join(homeDir, '.harness-backups'),
     stamp,
-    canaries: buildRealCanaries(repoDir, homeDir),
+    canaries: selectedCanaries(repoDir, homeDir, only),
     log: console.log,
   })
   if (outcome.ok) console.log(`Promotion finished. Backup: ${outcome.backupDir}`)
@@ -408,10 +421,26 @@ function runRestore(homeDir, stamp) {
   }
 }
 
-export async function runCli(args, { repoDir, homeDir }) {
-  if (args.length === 0) return runPreview(repoDir, homeDir)
-  if (args.length === 1 && args[0] === '--apply') return runApply(repoDir, homeDir)
-  if (args.length === 2 && args[0] === '--restore') return runRestore(homeDir, args[1])
+export function parseArgs(args) {
+  if (args.length === 2 && args[0] === '--restore') return { mode: 'restore', stamp: args[1] }
+  const rest = [...args]
+  let only
+  const onlyAt = rest.indexOf('--only')
+  if (onlyAt !== -1) {
+    only = rest[onlyAt + 1]
+    if (!TARGET_NAMES.includes(only)) return null
+    rest.splice(onlyAt, 2)
+  }
+  if (rest.length === 0) return { mode: 'preview', only }
+  if (rest.length === 1 && rest[0] === '--apply') return { mode: 'apply', only }
+  return null
+}
+
+export async function runCli(args, { repoDir, homeDir, preflight = runPreflight }) {
+  const parsed = parseArgs(args)
+  if (parsed?.mode === 'preview') return runPreview(repoDir, homeDir, parsed.only, preflight)
+  if (parsed?.mode === 'apply') return runApply(repoDir, homeDir, parsed.only, preflight)
+  if (parsed?.mode === 'restore') return runRestore(homeDir, parsed.stamp)
   console.error(USAGE)
   return 2
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { classifyEntryChanges, claudeCanary, failingTestNames, formatPreview, formatPromotionFailure, formatStamp, opencodeCanary, parseClaudeCanaryOutput, previewTarget, promote, runPreflight } from './promote.mjs'
+import { classifyEntryChanges, claudeCanary, failingTestNames, formatPreview, formatPromotionFailure, formatStamp, opencodeCanary, parseArgs, runCli, selectTargets, parseClaudeCanaryOutput, previewTarget, promote, runPreflight } from './promote.mjs'
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'promote-test-'))
@@ -398,4 +398,55 @@ test('previewTarget lists a single-file entry whose content differs as changed',
   writeFile(path.join(target.sourceDir, 'statusline-command.sh'), 'new script')
   writeFile(path.join(target.targetDir, 'statusline-command.sh'), 'old script')
   assert.equal(previewTarget(target).changes.changed.includes('statusline-command.sh'), true)
+})
+
+test('parseArgs reads --only with preview and apply in either order', () => {
+  assert.deepEqual(parseArgs([]), { mode: 'preview', only: undefined })
+  assert.deepEqual(parseArgs(['--apply']), { mode: 'apply', only: undefined })
+  assert.deepEqual(parseArgs(['--only', 'opencode']), { mode: 'preview', only: 'opencode' })
+  assert.deepEqual(parseArgs(['--apply', '--only', 'opencode']), { mode: 'apply', only: 'opencode' })
+  assert.deepEqual(parseArgs(['--only', 'claude', '--apply']), { mode: 'apply', only: 'claude' })
+  assert.deepEqual(parseArgs(['--restore', '20261209-154133']), { mode: 'restore', stamp: '20261209-154133' })
+})
+
+test('parseArgs rejects an unknown or missing --only target', () => {
+  assert.equal(parseArgs(['--only']), null)
+  assert.equal(parseArgs(['--only', 'vim']), null)
+  assert.equal(parseArgs(['--apply', '--only']), null)
+  assert.equal(parseArgs(['--apply', '--extra']), null)
+})
+
+test('selectTargets keeps every target without --only and one target with it', () => {
+  const targets = [{ name: 'claude' }, { name: 'opencode' }]
+  assert.deepEqual(selectTargets(targets, undefined), targets)
+  assert.deepEqual(selectTargets(targets, 'opencode'), [{ name: 'opencode' }])
+  const canaries = [{ target: 'claude' }, { target: 'opencode' }]
+  assert.deepEqual(selectTargets(canaries, 'opencode', (canary) => canary.target), [{ target: 'opencode' }])
+})
+
+for (const { only, created, other } of [
+  { only: 'opencode', created: ['.config', 'opencode'], other: ['.claude'] },
+  { only: 'claude', created: ['.claude'], other: ['.config', 'opencode'] },
+]) {
+  test(`runCli previews only the ${only} harness with --only ${only}`, async (t) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'promote-only-'))
+    t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(homeDir, ...created), { recursive: true })
+    const printed = []
+    t.mock.method(console, 'log', (text) => printed.push(String(text)))
+    const repoDir = path.resolve(import.meta.dirname, '..')
+    const code = await runCli(['--only', only], { repoDir, homeDir, preflight: () => [] })
+    assert.equal(code, 0)
+    const output = printed.join('\n')
+    assert.match(output, new RegExp(`Harness ${only}`))
+    assert.doesNotMatch(output, new RegExp(`Harness ${only === 'claude' ? 'opencode' : 'claude'}`))
+    assert.equal(fs.existsSync(path.join(homeDir, ...other)), false)
+  })
+}
+
+test('runCli prints the usage for an unknown --only target', async (t) => {
+  const errors = []
+  t.mock.method(console, 'error', (text) => errors.push(String(text)))
+  assert.equal(await runCli(['--apply', '--only', 'vim'], { repoDir: '.', homeDir: '.' }), 2)
+  assert.match(errors.join('\n'), /--only claude\|opencode/)
 })

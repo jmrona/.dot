@@ -245,6 +245,39 @@ describe('runWave', () => {
     }
   })
 
+  it('moves low-priority findings and context requests to notes and keeps blocking ones', async () => {
+    const review: ChildRunResult = { ok: true, sessionID: 'r', value: { verdict: 'FAIL', findings: [
+      '[P2] Spec compliance, fixture.html:1: changes the approved path.',
+      '[P3] Spec compliance, test.ts:19: no literal output recorded.',
+      'NEEDS_CONTEXT: The parent must supply the full base and HEAD SHAs.',
+    ] } }
+    const { dependencies, runner } = dependenciesFor([DONE, review, DONE, PASS])
+    const result = await runWave(buildPlan(), dependencies)
+    assert.deepEqual(result.tasks.T1.reviews[0], {
+      verdict: 'FAIL',
+      findings: ['[P2] Spec compliance, fixture.html:1: changes the approved path.'],
+      notes: ['[P3] Spec compliance, test.ts:19: no literal output recorded.', 'NEEDS_CONTEXT: The parent must supply the full base and HEAD SHAs.'],
+    })
+    assert.match(runner.specs[2].text, /changes the approved path/)
+    assert.doesNotMatch(runner.specs[2].text, /HEAD SHAs|no literal output/, 'Only blocking findings reach the correction')
+  })
+
+  it('passes a FAIL whose findings are all low priority or context requests', async () => {
+    const review: ChildRunResult = { ok: true, sessionID: 'r', value: { verdict: 'FAIL', findings: ['P3: rename x', 'nit - spacing', 'NEEDS_CONTEXT: show RED output'], notes: ['keep'] } }
+    const { dependencies, runner } = dependenciesFor([DONE, review])
+    const result = await runWave(buildPlan(), dependencies)
+    assert.equal(result.tasks.T1.state, 'verified')
+    assert.equal(runner.specs.length, 2)
+    assert.deepEqual(result.tasks.T1.reviews, [{ verdict: 'PASS', findings: [], notes: ['keep', 'P3: rename x', 'nit - spacing', 'NEEDS_CONTEXT: show RED output'] }])
+  })
+
+  it('keeps a P1 or P2 finding and an unlabelled finding blocking', async () => {
+    const review: ChildRunResult = { ok: true, sessionID: 'r', value: { verdict: 'FAIL', findings: ['[P1] breaks login', 'P2: wrong total', 'The parser drops the last line'] } }
+    const { dependencies } = dependenciesFor([DONE, review, DONE, PASS])
+    const result = await runWave(buildPlan(), dependencies)
+    assert.deepEqual(result.tasks.T1.reviews[0], { verdict: 'FAIL', findings: ['[P1] breaks login', 'P2: wrong total', 'The parser drops the last line'] })
+  })
+
   it('asks a correction review to check the earlier findings first', async () => {
     const { dependencies, runner } = dependenciesFor([DONE, failVerdict('handle the empty list'), DONE, PASS])
     await runWave(buildPlan(), dependencies)
