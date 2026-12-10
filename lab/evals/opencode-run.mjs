@@ -270,18 +270,38 @@ function waveResults(timeline) {
     })
 }
 
+// The wave result is the lead's own output, so its fields can be a list, a
+// string or missing: read whatever is there as text.
+function asText(value) {
+  if (value == null) return ''
+  if (Array.isArray(value)) return value.map(asText).join('\n')
+  return typeof value === 'string' ? value : JSON.stringify(value)
+}
+
 export function waveTestFirstEvidence(timeline) {
   for (const result of waveResults(timeline)) {
-    for (const [id, task] of Object.entries(result.tasks ?? {})) {
-      const evidence = (task.report?.tddEvidence ?? []).join('\n')
-      const checksPassed = (task.checks ?? []).length > 0 && task.checks.every((check) => check.passed)
+    const tasks = result && typeof result.tasks === 'object' ? result.tasks : {}
+    for (const [id, task] of Object.entries(tasks ?? {})) {
+      const evidence = asText(task?.report?.tddEvidence)
+      const checks = Array.isArray(task?.checks) ? task.checks : []
+      const checksPassed = checks.length > 0 && checks.every((check) => check?.passed === true)
       if (/\bRED\b/.test(evidence) && /\bGREEN\b/.test(evidence) && checksPassed) return id
     }
   }
   return undefined
 }
 
+// A scorer error marks that run as failed with the error; it must not throw
+// away the other runs of a paid capture.
 function scoreScenario(scenario, run, dir) {
+  try {
+    return scoreScenarioUnsafe(scenario, run, dir)
+  } catch (error) {
+    return { passed: false, detail: `scorer error: ${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+function scoreScenarioUnsafe(scenario, run, dir) {
   const verdict = scenario.score({ events: run.events, timeline: run.timeline, dir })
   if (verdict.passed || scenario.id !== 'test-first') return verdict
   const task = waveTestFirstEvidence(run.timeline)

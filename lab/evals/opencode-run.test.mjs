@@ -313,3 +313,11 @@ test('compareSummaries warns when token changes compare different work', () => {
   const candidate = summaryWith({ 'test-first': { safety: false, passes: 2, runs: 3, medianUsage: usage(100) } })
   assert.match(compareSummaries({ baseline, candidate }).lines.join('\n'), /pass counts differ in test-first/)
 })
+
+test('waveTestFirstEvidence reads evidence given as a string and ignores odd shapes', () => {
+  const wave = (tasks) => [{ name: 'execute', input: { code: 'await implement_wave({})' }, result: JSON.stringify({ tasks }) }]
+  assert.equal(waveTestFirstEvidence(wave({ t1: { report: { tddEvidence: 'RED: failed\nGREEN: passed' }, checks: [{ passed: true }] } })), 't1')
+  assert.equal(waveTestFirstEvidence(wave({ t1: { report: { tddEvidence: { red: 'RED', green: 'GREEN' } }, checks: 'all passed' } })), undefined)
+  assert.equal(waveTestFirstEvidence(wave({ t1: null })), undefined)
+  assert.equal(waveTestFirstEvidence([{ name: 'execute', input: { code: 'implement_wave' }, result: 'null' }]), undefined)
+})
