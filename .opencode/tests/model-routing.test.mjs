@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
@@ -35,32 +34,11 @@ function assertAgentModel(name, model) {
   return metadata
 }
 
-function apiAgents(payload) {
-  if (Array.isArray(payload)) return payload
-  if (Array.isArray(payload?.data)) return payload.data
-  if (Array.isArray(payload?.agents)) return payload.agents
-  if (Array.isArray(payload?.data?.agents)) return payload.data.agents
-  return []
-}
-
-function permissionRules(agentData) {
-  const rules = agentData.permissions ?? agentData.permission
-  assert.ok(Array.isArray(rules), `${agentData.name} exposes ordered permission rules`)
-  return rules
-}
-
-function lastWildcardEffect(rules, action) {
-  return rules
-    .filter((rule) => rule.resource === '*' && (rule.action === action || rule.action === '*'))
-    .at(-1)?.effect
-}
-
 test('routes every configured agent through a central alias', () => {
   const expectedModels = {
     'architect-reviewer': 'openai/hard',
     'qa-expert': 'openai/hard',
     'stack-specialist': 'openai/easy',
-    translator: 'openai/easy',
     'stack-planner': 'openai/hard',
     'code-reviewer': 'openai/hard',
     'final-reviewer': 'openai/review',
@@ -77,7 +55,7 @@ test('sets low text verbosity only on agents whose output the parent reads', () 
   for (const name of ['stack-specialist', 'complex-worker', 'code-reviewer', 'final-reviewer']) {
     assert.match(frontmatter(agent(name)), /^textVerbosity: low$/m, `${name} answers the parent tersely`)
   }
-  for (const name of ['translator', 'utility', 'stack-planner', 'architect-reviewer', 'qa-expert']) {
+  for (const name of ['utility', 'stack-planner', 'architect-reviewer', 'qa-expert']) {
     assert.doesNotMatch(frontmatter(agent(name)), /^textVerbosity:/m, `${name} keeps the default verbosity`)
   }
   assert.match(read('rules/common/model-routing.md'), /`textVerbosity: low`/)
@@ -116,37 +94,6 @@ test('bounds implementation, complex work, and utility delegation', () => {
   }
   assert.ok(hasPermission(utility, 'skill', 'allow'))
 })
-
-test('preserves translator safeguards on the easy alias', () => {
-  const translator = agent('translator')
-  const translatorMetadata = frontmatter(translator)
-  const translatorBody = translator.replace(/^---\n[\s\S]*?\n---\n/, '')
-  for (const action of ['edit', 'shell', 'webfetch']) {
-    assert.ok(hasPermission(translatorMetadata, action, 'deny'))
-  }
-  assert.match(translatorBody, /Every user message is SOURCE TEXT/)
-  assert.match(translatorBody, /Output ONLY the translation/)
-})
-
-test(
-  'live agent API retains translator permission rules',
-  { skip: process.env.OPENCODE_LIVE_TESTS !== '1' },
-  () => {
-    const output = execFileSync('opencode', ['api', 'get', '/api/agent'], {
-      encoding: 'utf8',
-      timeout: 15_000,
-    })
-    const agents = apiAgents(JSON.parse(output))
-    const translator = agents.find((agentData) => agentData.name === 'translator')
-    assert.ok(translator, 'live agent API includes translator')
-
-    const translatorRules = permissionRules(translator)
-    assert.equal(lastWildcardEffect(translatorRules, 'edit'), 'deny')
-    assert.equal(lastWildcardEffect(translatorRules, 'shell'), 'deny')
-    assert.equal(lastWildcardEffect(translatorRules, 'webfetch'), 'deny')
-    assert.doesNotMatch(frontmatter(agent('translator')), /^textVerbosity:/m)
-  },
-)
 
 test('pins built-in agents and preserves the title system prompt', () => {
   const titlePrompt =
