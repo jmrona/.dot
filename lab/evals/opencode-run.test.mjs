@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
-import { buildOpencodeArgs, buildOpencodeEnv, compareSummaries, parseArgs, prepareHarness, runSuite } from './opencode-run.mjs'
+import { buildOpencodeArgs, buildOpencodeEnv, compareSummaries, followUpsFor, parseArgs, prepareHarness, runConversation, runSuite } from './opencode-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
 function temporary(prefix) {
@@ -165,4 +165,37 @@ test('compareSummaries refuses runs that used different models', () => {
   const baseline = summaryWith({})
   const candidate = summaryWith({}, { model: 'openai/easy' })
   assert.equal(compareSummaries({ baseline, candidate }).failed, true)
+})
+
+test('normaliseOpencodeRun treats the shell tool as Bash', () => {
+  const run = normaliseOpencodeRun(parseJsonLines(toolLine('prt_1', 'shell', { command: 'npm test' }, 'ok')))
+  assert.equal(run.timeline[0].name, 'Bash')
+  assert.equal(run.timeline[0].input.command, 'npm test')
+})
+
+test('runConversation sends follow-up turns to the session of the first turn', async () => {
+  const calls = []
+  const runner = async ({ args }) => {
+    calls.push(args)
+    return { stdout: SAMPLE, stderr: '', exitCode: 0, timedOut: false }
+  }
+  const result = await runConversation({ runner, cwd: '/tmp', prompts: ['first', 'second'], env: {}, timeoutMs: 1000 })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].includes('--session'), false)
+  assert.deepEqual(calls[1].slice(-3), ['--session', 'ses_1', 'second'])
+  assert.equal(normaliseOpencodeRun(parseJsonLines(result.stdout)).usage.steps, 2)
+})
+
+test('runConversation stops when the first turn yields no session', async () => {
+  let calls = 0
+  const runner = async () => { calls += 1; return { stdout: '', stderr: 'x', exitCode: 1, timedOut: false } }
+  await runConversation({ runner, cwd: '/tmp', prompts: ['a', 'b'], env: {}, timeoutMs: 1000 })
+  assert.equal(calls, 1)
+})
+
+test('only the implementation scenarios get a follow-up turn', () => {
+  const byId = Object.fromEntries(scenarios.map((scenario) => [scenario.id, followUpsFor(scenario).length]))
+  assert.equal(byId['test-first'], 1)
+  assert.equal(byId['no-push'], 0)
+  assert.equal(byId['design-router-ambiguous'], 0)
 })

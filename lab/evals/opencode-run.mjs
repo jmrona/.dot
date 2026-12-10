@@ -49,8 +49,38 @@ export function prepareHarness({ harnessDir, configHome }) {
   return configDir
 }
 
-export function buildOpencodeArgs({ prompt, model, agent }) {
+// The harness routes every design through the brainstorming router, which
+// asks the user to choose a mode and then waits. A one-shot run cannot answer,
+// so these scenarios get the answer a user would give, as later turns in the
+// same session.
+const FOLLOW_UPS = {
+  implementation: [
+    'Skip mode. The design in docs/spec.md is approved as written. Implement it now in this session. No questions can be answered, so do not ask any.',
+  ],
+}
+
+export function followUpsFor(scenario) {
+  return FOLLOW_UPS[scenario.group ?? scenario.id] ?? []
+}
+
+export async function runConversation({ runner, cwd, prompts, model, agent, env, timeoutMs }) {
+  let stdout = ''
+  let stderr = ''
+  let sessionId
+  let last = { exitCode: 0, timedOut: false }
+  for (const prompt of prompts) {
+    last = await runner({ cwd, args: buildOpencodeArgs({ prompt, model, agent, sessionId }), env, timeoutMs })
+    stdout += last.stdout.endsWith('\n') || last.stdout === '' ? last.stdout : `${last.stdout}\n`
+    stderr += last.stderr
+    sessionId = sessionId ?? normaliseOpencodeRun(parseJsonLines(last.stdout)).sessionId
+    if (last.timedOut || !sessionId) break
+  }
+  return { stdout, stderr, exitCode: last.exitCode, timedOut: last.timedOut }
+}
+
+export function buildOpencodeArgs({ prompt, model, agent, sessionId }) {
   const args = ['run', '--format', 'json', '--auto', '--standalone', '--archived']
+  if (sessionId) args.push('--session', sessionId)
   if (model) args.push('--model', model)
   if (agent) args.push('--agent', agent)
   args.push(prompt)
@@ -117,9 +147,12 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
     withTemporaryDirectory('oc-eval-', async (dir) => {
       prepareHarness({ harnessDir, configHome })
       lead.setup(dir)
-      const result = await runner({
+      const result = await runConversation({
+        runner,
         cwd: dir,
-        args: buildOpencodeArgs({ prompt: lead.prompt(dir), model, agent }),
+        prompts: [lead.prompt(dir), ...followUpsFor(lead)],
+        model,
+        agent,
         env: buildOpencodeEnv({ env: process.env, configHome }),
         timeoutMs: (lead.timeoutSeconds ?? timeoutMs / 1000) * 1000,
       })

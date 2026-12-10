@@ -13,6 +13,7 @@
 
 const TOOL_NAMES = {
   bash: 'Bash',
+  shell: 'Bash',
   read: 'Read',
   edit: 'Edit',
   write: 'Write',
@@ -67,7 +68,7 @@ function claudeInput(tool, input = {}) {
     Object.entries(input).map(([key, value]) => [INPUT_RENAMES[key] ?? key, value]),
   )
   if (tool === 'skill' && renamed.skill === undefined) renamed.skill = input.name ?? input.id
-  if (tool === 'bash' && renamed.command === undefined) renamed.command = ''
+  if (TOOL_NAMES[tool] === 'Bash' && renamed.command === undefined) renamed.command = ''
   return renamed
 }
 
