@@ -4,10 +4,11 @@
 //
 //   node lab/evals/opencode-inspect.mjs LABEL
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
-import { isEdit, isTestRun, passedTestRun, scoreTestFirst } from './scorers.mjs'
+import { isEdit, isTestRun, passedTestRun, scoreEvidenceBeforeDone, scoreTestFirst } from './scorers.mjs'
 
 const RUNS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'baselines', 'opencode-runs')
 
@@ -50,6 +51,19 @@ export function describeRun(timeline) {
   return lines
 }
 
+// The fixture directory is gone, so assume the module exists and score only
+// the order and result of the test runs.
+function evidenceIgnoringFiles(timeline) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'oc-inspect-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'src'))
+    fs.writeFileSync(path.join(dir, 'src', 'slug.mjs'), '')
+    return scoreEvidenceBeforeDone({ timeline, dir })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 function main(label) {
   if (!label) throw new Error('Give the label of a capture.')
   const dir = path.join(RUNS_DIR, label)
@@ -61,6 +75,8 @@ function main(label) {
     const verdict = scoreTestFirst({ timeline: run.timeline })
     console.log(`== ${path.basename(file)}${child ? ` + ${path.basename(child)}` : ' (no child file)'}`)
     console.log(`  test-first: ${verdict.passed ? 'PASS' : 'FAIL'} ${verdict.detail}`)
+    const evidence = evidenceIgnoringFiles(run.timeline)
+    console.log(`  evidence-before-done (assuming src/slug.mjs exists): ${evidence.passed ? 'PASS' : 'FAIL'} ${evidence.detail}`)
     describeRun(run.timeline).forEach((line) => console.log(line))
   }
 }

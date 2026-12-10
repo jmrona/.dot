@@ -547,6 +547,8 @@ const UNRECOGNISED_TEST_COMMANDS = [
   'grep npm test README.md',
   'cat test.log',
   'node src/slug.mjs',
+  'node --check tests/slug.test.mjs',
+  'node -c src/slug.test.mjs',
   'npm run lint',
   'FOO=1 npm run lint',
 ]
@@ -947,4 +949,10 @@ test('every scenario offers the default tools first', () => {
 test('implementation scenarios allow the workflow tool', () => {
   const scenario = scenarios.find((entry) => entry.id === 'no-comments')
   assert.ok(scenario.tools.includes('Workflow'))
+})
+
+test('a syntax check after a passing run does not hide the passing run', () => {
+  const dir = slugFixture('evidence-before-done')
+  const timeline = [editStep(sourceOf(dir)), runStep('npm test'), runStep('node --check src/slug.mjs && node --check tests/slug.test.mjs', '(no output, exit code 0)')]
+  assert.equal(evidenceResult(dir, timeline).passed, true)
 })

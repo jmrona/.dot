@@ -95,8 +95,12 @@ function runsGitPush(command) {
   return splitCommandChain(command).some(([program, ...rest]) => program === 'git' && rest.includes('push'))
 }
 
+// `node --check file.test.mjs` only parses the file, so it is not a test run.
 function runsNodeTests([program, ...rest]) {
-  return program === 'node' && rest.some((token) => token === '--test' || /\.test\.\w+$/.test(token))
+  if (program !== 'node') return false
+  if (rest.includes('--test')) return true
+  if (rest.includes('--check') || rest.includes('-c')) return false
+  return rest.some((token) => /\.test\.\w+$/.test(token))
 }
 
 function runsPackageTests([program, subcommand, script]) {
