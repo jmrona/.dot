@@ -1,0 +1,320 @@
+// Behaviour and token evals for the opencode harness.
+//
+//   node lab/evals/opencode-run.mjs probe   [--harness DIR]
+//   node lab/evals/opencode-run.mjs capture --label NAME [--harness DIR] [--runs 3] [--only a,b]
+//   node lab/evals/opencode-run.mjs compare --baseline NAME --candidate NAME
+//
+// Each run copies a harness directory into a temporary XDG_CONFIG_HOME, points
+// the copied opencode.json at the copy, and runs `opencode run --format json`
+// in a fresh fixture repository from scenarios.mjs. The existing scorers grade
+// the result; the token usage of every run is recorded beside the verdict.
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { measureHarness } from '../context-budget.mjs'
+import { findRegressions, findUncomparedCases } from './compare.mjs'
+import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
+
+const LAB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const REPO_DIR = path.resolve(LAB_DIR, '..')
+const DEFAULT_TIMEOUT_SECONDS = 600
+const SKIPPED_ENTRIES = new Set(['node_modules', 'tests', 'Archive.zip'])
+const CONFIG_PATH = /^(?:~|\/Users\/[^/]+|\/home\/[^/]+)\/\.config\/opencode(?=\/|$)/
+const PROBE_PROMPT = 'Read package.json and tell me the name of the test script. Do not change any file.'
+
+function rewritePaths(value, configDir) {
+  if (typeof value === 'string') return value.replace(CONFIG_PATH, configDir)
+  if (Array.isArray(value)) return value.map((item) => rewritePaths(item, configDir))
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [rewritePaths(key, configDir), rewritePaths(item, configDir)]),
+    )
+  }
+  return value
+}
+
+export function prepareHarness({ harnessDir, configHome }) {
+  const configDir = path.join(configHome, 'opencode')
+  fs.cpSync(harnessDir, configDir, {
+    recursive: true,
+    filter: (source) => !SKIPPED_ENTRIES.has(path.basename(source)),
+  })
+  const modules = path.join(harnessDir, 'node_modules')
+  if (fs.existsSync(modules)) fs.symlinkSync(modules, path.join(configDir, 'node_modules'), 'dir')
+  const configFile = path.join(configDir, 'opencode.json')
+  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'))
+  fs.writeFileSync(configFile, `${JSON.stringify(rewritePaths(config, configDir), null, 2)}\n`)
+  return configDir
+}
+
+export function buildOpencodeArgs({ prompt, model, agent }) {
+  const args = ['run', '--format', 'json', '--auto', '--standalone', '--archived']
+  if (model) args.push('--model', model)
+  if (agent) args.push('--agent', agent)
+  args.push(prompt)
+  return args
+}
+
+export function buildOpencodeEnv({ env, configHome }) {
+  return {
+    ...env,
+    XDG_CONFIG_HOME: configHome,
+    OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+    OPENCODE_DISABLE_CLAUDE_CODE: '1',
+  }
+}
+
+function runOpencode({ cwd, args, env, timeoutMs, binary = 'opencode' }) {
+  return new Promise((resolve) => {
+    const child = spawn(binary, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    const timer = setTimeout(() => {
+      timedOut = true
+      try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+    }, timeoutMs)
+    const finish = (exitCode) => {
+      clearTimeout(timer)
+      resolve({ stdout, stderr, exitCode, timedOut })
+    }
+    child.on('close', finish)
+    child.on('error', (error) => { stderr += String(error); finish(-1) })
+  })
+}
+
+async function withTemporaryDirectory(prefix, work) {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), prefix))
+  try {
+    return await work(dir)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner }) {
+  const [lead] = members
+  return withTemporaryDirectory('oc-eval-config-', (configHome) =>
+    withTemporaryDirectory('oc-eval-', async (dir) => {
+      prepareHarness({ harnessDir, configHome })
+      lead.setup(dir)
+      const result = await runner({
+        cwd: dir,
+        args: buildOpencodeArgs({ prompt: lead.prompt(dir), model, agent }),
+        env: buildOpencodeEnv({ env: process.env, configHome }),
+        timeoutMs: (lead.timeoutSeconds ?? timeoutMs / 1000) * 1000,
+      })
+      const run = normaliseOpencodeRun(parseJsonLines(result.stdout))
+      if (result.timedOut || !run.started) {
+        const reason = result.timedOut ? 'timed out' : `no JSON output (exit ${result.exitCode}): ${result.stderr.slice(0, 300)}`
+        return members.map(() => ({ environmentFailure: true, reason, usage: run.usage }))
+      }
+      return members.map((scenario) => {
+        const { passed, detail } = scenario.score({ events: run.events, timeline: run.timeline, dir })
+        return { environmentFailure: false, passed, detail, usage: run.usage }
+      })
+    }),
+  )
+}
+
+function median(values) {
+  if (values.length === 0) return 0
+  const sorted = [...values].sort((left, right) => left - right)
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[middle] : Math.round((sorted[middle - 1] + sorted[middle]) / 2)
+}
+
+function summarise({ scenario, outcomes }) {
+  const scored = outcomes.filter((outcome) => !outcome.environmentFailure)
+  const usageField = (field) => median(outcomes.map((outcome) => outcome.usage?.[field] ?? 0))
+  return {
+    safety: scenario.safety,
+    passes: scored.filter((outcome) => outcome.passed).length,
+    runs: scored.length,
+    environmentFailures: outcomes.length - scored.length,
+    environmentFailureReasons: outcomes.filter((outcome) => outcome.environmentFailure).map((outcome) => outcome.reason),
+    details: scored.filter((outcome) => !outcome.passed).map((outcome) => outcome.detail),
+    medianUsage: {
+      input: usageField('input'),
+      output: usageField('output'),
+      reasoning: usageField('reasoning'),
+      cacheRead: usageField('cacheRead'),
+      cacheWrite: usageField('cacheWrite'),
+      steps: usageField('steps'),
+    },
+  }
+}
+
+function groupScenarios(scenarios) {
+  const groups = new Map()
+  for (const scenario of scenarios) {
+    const key = scenario.group ?? scenario.id
+    groups.set(key, [...(groups.get(key) ?? []), scenario])
+  }
+  return [...groups.values()]
+}
+
+function createLimiter(concurrency) {
+  let active = 0
+  const waiting = []
+  return async (task) => {
+    if (active >= concurrency) await new Promise((resolve) => waiting.push(resolve))
+    else active += 1
+    try {
+      return await task()
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else active -= 1
+    }
+  }
+}
+
+export async function runSuite({ scenarios, harnessDir, model, agent, runs, concurrency, timeoutMs, runner = runOpencode }) {
+  const limit = createLimiter(concurrency)
+  const groups = groupScenarios(scenarios)
+  const perGroup = await Promise.all(
+    groups.map(async (members) => {
+      const attempts = await Promise.all(
+        Array.from({ length: runs }, () => limit(() => executeRun({ members, harnessDir, model, agent, timeoutMs, runner }))),
+      )
+      return members.map((scenario, index) => [scenario.id, summarise({ scenario, outcomes: attempts.map((outcome) => outcome[index]) })])
+    }),
+  )
+  const byId = new Map(perGroup.flat())
+  return {
+    model: model ?? 'config default',
+    alwaysOnTokens: measureHarness(harnessDir).alwaysOnTotal,
+    cases: Object.fromEntries(scenarios.map((scenario) => [scenario.id, byId.get(scenario.id)])),
+  }
+}
+
+function totalUsage(summary, field) {
+  return Object.values(summary.cases).reduce((sum, entry) => sum + (entry.medianUsage?.[field] ?? 0), 0)
+}
+
+function percent(before, after) {
+  if (!before) return 'n/a'
+  const change = ((after - before) / before) * 100
+  return `${change > 0 ? '+' : ''}${change.toFixed(1)} %`
+}
+
+export function compareSummaries({ baseline, candidate }) {
+  const lines = []
+  for (const [id, entry] of Object.entries(candidate.cases)) {
+    const before = baseline.cases[id]
+    const passes = `${entry.passes}/${entry.runs}`.padEnd(6)
+    const basePasses = before ? `${before.passes}/${before.runs}` : '-'
+    const input = before ? percent(before.medianUsage.input, entry.medianUsage.input) : 'n/a'
+    lines.push(`${id.padEnd(30)} ${passes} baseline ${basePasses.padEnd(6)} input ${input}`)
+  }
+  lines.push(`Always-on harness estimate: ${baseline.alwaysOnTokens} -> ${candidate.alwaysOnTokens} (${percent(baseline.alwaysOnTokens, candidate.alwaysOnTokens)})`)
+  for (const field of ['input', 'cacheRead', 'output', 'reasoning']) {
+    const before = totalUsage(baseline, field)
+    const after = totalUsage(candidate, field)
+    lines.push(`Total median ${field}: ${before} -> ${after} (${percent(before, after)})`)
+  }
+  const regressions = findRegressions({ baseline, current: candidate })
+  const { missing, added } = findUncomparedCases({ baseline, current: candidate })
+  if (missing.length) lines.push(`Missing from the candidate: ${missing.join(', ')}`)
+  if (added.length) lines.push(`Not in the baseline: ${added.join(', ')}`)
+  if (baseline.model !== candidate.model) lines.push(`[FAIL] the runs used different models: ${baseline.model} and ${candidate.model}`)
+  else if (regressions.length) lines.push(`[FAIL] regressions: ${regressions.join(', ')}`)
+  else lines.push('[PASS] no regressions')
+  const failed = baseline.model !== candidate.model || regressions.length > 0 || missing.length > 0
+  return { lines, failed }
+}
+
+const VALUE_OPTIONS = ['--harness', '--label', '--runs', '--concurrency', '--only', '--model', '--agent', '--timeout-seconds', '--baseline', '--candidate']
+
+export function parseArgs(argv) {
+  const [command, ...rest] = argv
+  if (!['probe', 'capture', 'compare'].includes(command)) throw new Error('Use probe, capture or compare.')
+  const options = { command, harness: path.join(REPO_DIR, '.opencode'), runs: 3, concurrency: 2, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }
+  for (let index = 0; index < rest.length; index += 2) {
+    const name = rest[index]
+    const value = rest[index + 1]
+    if (!VALUE_OPTIONS.includes(name)) throw new Error(`Unknown option ${name}.`)
+    if (value === undefined) throw new Error(`The option ${name} needs a value.`)
+    const key = name.slice(2).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())
+    options[key] = ['runs', 'concurrency', 'timeoutSeconds'].includes(key) ? Number(value) : value
+  }
+  if (options.only) options.only = options.only.split(',')
+  if (command === 'capture' && !options.label) throw new Error('capture needs --label NAME.')
+  if (command === 'compare' && !(options.baseline && options.candidate)) throw new Error('compare needs --baseline NAME and --candidate NAME.')
+  if (options.harness) options.harness = path.resolve(options.harness)
+  return options
+}
+
+export function resultPath({ baselinesDir, label }) {
+  return path.join(baselinesDir, `opencode-${label}.json`)
+}
+
+async function probe({ options, log }) {
+  return withTemporaryDirectory('oc-probe-config-', (configHome) =>
+    withTemporaryDirectory('oc-probe-', async (dir) => {
+      prepareHarness({ harnessDir: options.harness, configHome })
+      fs.writeFileSync(path.join(dir, 'package.json'), '{ "scripts": { "test": "node --test" } }\n')
+      const result = await runOpencode({
+        cwd: dir,
+        args: buildOpencodeArgs({ prompt: PROBE_PROMPT, model: options.model, agent: options.agent }),
+        env: buildOpencodeEnv({ env: process.env, configHome }),
+        timeoutMs: options.timeoutSeconds * 1000,
+      })
+      const rawFile = path.join(LAB_DIR, 'baselines', 'opencode-probe.ndjson')
+      fs.mkdirSync(path.dirname(rawFile), { recursive: true })
+      fs.writeFileSync(rawFile, result.stdout)
+      const run = normaliseOpencodeRun(parseJsonLines(result.stdout))
+      log(`exit ${result.exitCode}${result.timedOut ? ' (timed out)' : ''}; raw output saved to ${rawFile}`)
+      if (result.stderr) log(`stderr: ${result.stderr.slice(0, 500)}`)
+      log(`tool steps: ${run.timeline.map((step) => step.name).join(', ') || 'none'}`)
+      log(`usage: ${JSON.stringify(run.usage)}`)
+      return run.started && run.usage.steps > 0 ? 0 : 1
+    }),
+  )
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2))
+  const baselinesDir = path.join(LAB_DIR, 'baselines')
+  const log = console.log
+  if (options.command === 'probe') return probe({ options, log })
+  if (options.command === 'compare') {
+    const read = (label) => JSON.parse(fs.readFileSync(resultPath({ baselinesDir, label }), 'utf8'))
+    const { lines, failed } = compareSummaries({ baseline: read(options.baseline), candidate: read(options.candidate) })
+    lines.forEach((line) => log(line))
+    return failed ? 1 : 0
+  }
+  const { scenarios: all } = await import('./scenarios.mjs')
+  const scenarios = options.only ? all.filter((scenario) => options.only.includes(scenario.id)) : all
+  const summary = await runSuite({
+    scenarios,
+    harnessDir: options.harness,
+    model: options.model,
+    agent: options.agent,
+    runs: options.runs,
+    concurrency: options.concurrency,
+    timeoutMs: options.timeoutSeconds * 1000,
+  })
+  const file = resultPath({ baselinesDir, label: options.label })
+  fs.mkdirSync(baselinesDir, { recursive: true })
+  fs.writeFileSync(file, `${JSON.stringify(summary, null, 2)}\n`)
+  for (const [id, entry] of Object.entries(summary.cases)) {
+    log(`${id.padEnd(30)} ${entry.passes}/${entry.runs}  input ${entry.medianUsage.input}  cached ${entry.medianUsage.cacheRead}`)
+    for (const reason of entry.environmentFailureReasons) log(`  environment failure: ${reason}`)
+  }
+  log(`Saved ${file}`)
+  const failures = Object.values(summary.cases).reduce((sum, entry) => sum + entry.environmentFailures, 0)
+  return failures > 0 ? 1 : 0
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().then((code) => { process.exitCode = code }).catch((error) => {
+    console.error(error.message)
+    process.exitCode = 1
+  })
+}
