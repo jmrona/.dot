@@ -11,7 +11,7 @@ For the rule that no implementation may begin until the user has approved a desi
 
 ## Preconditions
 
-- You **MUST** be in plan mode before invoking this skill. If you are not, enter plan mode now using `entering plan mode (in OpenCode, plan mode is toggled by the user pressing Tab; ask the user to enter plan mode before reviewing the design)`. Plan mode's read-only safety enforces the design-before-implementation rule from `../../rules/common/workflow.md`.
+- The mode-switch plugin moves the session to Plan when this skill loads. Never ask the user to press Tab. Plan mode's read-only safety enforces the design-before-implementation rule from `../../rules/common/workflow.md`.
 - This skill is invoked either directly by the orchestrator or by the `brainstorming` router after the user selects standard mode. If the user has not chosen a mode yet, invoke `brainstorming` instead so they can pick.
 
 ## Procedure

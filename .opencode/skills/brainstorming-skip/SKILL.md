@@ -5,13 +5,14 @@ description: "Lightweight design capture for cases where structured brainstormin
 
 # Brainstorming (Skip)
 
-The escape hatch for the brainstorming router. The user has indicated they already have a clear design and do not want to go through structured dialogue, walkthrough, or committee deliberation. This skill captures the user's design as a brief statement, gets explicit approval via plan mode, and hands off to implementation.
+The escape hatch for the brainstorming router. The user has indicated they already have a clear design and do not want to go through structured dialogue, walkthrough, or committee deliberation. This skill captures the user's design as a brief statement, gets explicit approval, and hands off to implementation.
 
-For the rule that no implementation may begin until the user has approved a design, see `../../rules/common/workflow.md`. The skip path satisfies that rule by capturing a brief design statement and getting explicit approval through `exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)`.
+For the rule that no implementation may begin until the user has approved a design, see `../../rules/common/workflow.md`. The skip path satisfies that rule by capturing a brief design statement and getting explicit approval through the approval step.
 
 ## Preconditions
 
-- You **MUST** be in plan mode before invoking this skill. The `brainstorming` router enters plan mode before invoking any mode skill. If you somehow arrived here without plan mode, enter it now using `entering plan mode (in OpenCode, plan mode is toggled by the user pressing Tab; ask the user to enter plan mode before reviewing the design)`.
+- The mode-switch plugin moves the session to Build when this skill loads, because the user chose skip: the design is already agreed. The approval step below is the gate, so edit no file until the user has approved the captured design. Never ask the user to press Tab or to switch agents, unless the plugin reports that a switch failed.
+- **The approval step** means: present the design as the plan content and get the user's explicit approval, given before you presented it or in reply to it. Once you have it, continue to the next step without waiting.
 - This skill is invoked only from the `brainstorming` router after the user explicitly picks "Skip brainstorming". You **MUST NOT** invoke this skill directly to bypass the router.
 - The skip option is for cases where the user already knows what they want. If the user is uncertain or asking for help with the design, this is the wrong skill, return to the router and let them pick a different mode.
 
@@ -25,7 +26,7 @@ For the rule that no implementation may begin until the user has approved a desi
 
    Copy the user's statement verbatim into **Requirements (verbatim)**, one `S#` per requirement sentence, without paraphrasing. Any acceptance criterion that the user's words do not state goes under **Derived criteria**, each with its reason. A derived criterion **MUST NOT** appear among the requirements. Every bullet under **Design** ends with `[S#]` (one or more) or `[derived: <reason>]`. A derived design element also appears under **Derived criteria**.
 
-4. **Present the captured design via plan mode.** The parent uses `exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)` to present the user's statement, or the faithful summary when judgement was needed, as the plan content. The parent checks that no unapproved requirement was added. Format:
+4. **Present the captured design for approval.** The parent uses the approval step to present the user's statement, or the faithful summary when judgement was needed, as the plan content. The parent checks that no unapproved requirement was added. Format:
 
    ```
    ## Approved Design (skip mode)
@@ -60,7 +61,7 @@ For the rule that no implementation may begin until the user has approved a desi
      multiSelect: false
    ```
 
-6. **Hand off via `skill`.** Invoke `subagent-driven-development` or `create-tickets` as step 5 decides. If the handoff is implementation, invoke `subagent-driven-development` now, even if Plan mode is still active. The mode-switch plugin moves the session to Build before the skill loads. Do not ask the user to switch agents unless the plugin reports that the switch failed. **MUST NOT** invoke any other skill from here.
+6. **Hand off via `skill`.** Invoke `subagent-driven-development` or `create-tickets` as step 5 decides. If the handoff is implementation, invoke `subagent-driven-development` now. Do not ask the user to switch agents unless the plugin reports that the switch failed. **MUST NOT** invoke any other skill from here.
 
 ## What Skip Mode Does Not Do
 
@@ -78,7 +79,7 @@ The user and the agent already discussed a design earlier in the conversation ("
 ```
 [No re-prompt for a design statement, it is already in context.]
 
-[Use exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads) with:]
+[Use the approval step with:]
 ## Approved Design (skip mode)
 
 **What to build:** Add a `--dry-run` flag to the deploy script that prints the actions it would take without executing them.
@@ -95,7 +96,7 @@ The user and the agent already discussed a design earlier in the conversation ("
 
 **Out of scope:** Nothing flagged.
 
-[User approves via exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)]
+[User approves via the approval step]
 ```
 
 ## Worked Example (no design yet in context)
@@ -107,7 +108,7 @@ You: What would you like to build? A 1-3 sentence description is enough.
 
 User: Add a --dry-run flag to the deploy script that prints what it would do without actually doing it.
 
-[Use exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads) with:]
+[Use the approval step with:]
 ## Approved Design (skip mode)
 
 **What to build:** Add a `--dry-run` flag to the deploy script that prints the actions it would take without executing them.
@@ -128,7 +129,7 @@ User: Add a --dry-run flag to the deploy script that prints what it would do wit
 
 **Out of scope:** Nothing flagged.
 
-[User approves via exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)]
+[User approves via the approval step]
 
 [Ask via question: Implement directly or Create tickets first?]
 User picks: Implement directly
@@ -141,7 +142,7 @@ User picks: Implement directly
 You **MUST NOT** invoke `create-tickets` or `subagent-driven-development` until all of these are true:
 
 - The user provided a brief design statement
-- You presented it via `exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)` and the user approved
+- You presented it via the approval step and the user approved
 - Without a `Source: work-on-ticket` line, the user picked an implementation next step via `question` or the user's approval already asked for implementation
 
 If any one of these is false, the gate has not been crossed, and you **MUST NOT** hand off.
@@ -152,7 +153,7 @@ If any one of these is false, the gate has not been crossed, and you **MUST NOT*
 |------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | Treating skip as "no design needed"                              | Skip is "lightweight design", not "no design". The brief statement IS the design.                                                              |
 | Stacking multiple clarifying questions                           | Skip is the lightweight path. If you need a dialogue, the user should be in standard or committee mode instead.                                   |
-| Skipping the `exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)` step                           | `exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)` is how the user approves. Without it, you have not satisfied the workflow.md "explicit approval" requirement.             |
+| Skipping the approval step step                               | The approval step is how the user approves. Without it, you have not satisfied the workflow.md "explicit approval" requirement.             |
 | Running `design-review`                                          | The user explicitly chose a lightweight path. Running design-review defeats the purpose. The reviewer is the user.                             |
 | Inventing requirements not in the user's statement               | YAGNI per `../../rules/common/coding-style.md`. The design covers what the user asked for, not what you would also build.                     |
 | Routing to skip yourself instead of letting the user pick        | The router asks; the user picks. You **MUST NOT** invoke this skill except as a hand-off from the router after the user explicitly picks skip. |

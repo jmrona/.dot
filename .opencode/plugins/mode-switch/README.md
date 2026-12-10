@@ -20,11 +20,11 @@ Design skills switch the session to `plan`:
 - `brainstorming`
 - `brainstorming-standard`
 - `brainstorming-committee`
-- `brainstorming-skip`
 - `work-on-ticket`
 
-Implementation skills switch the session to `build`:
+Implementation skills, and `brainstorming-skip`, switch the session to `build`:
 
+- `brainstorming-skip`: the user chose skip because the design is already agreed. In Plan, the model kept asking the user to switch agents instead of handing off, so the skill's own approval step now gates the first edit.
 - `subagent-driven-development`
 - `fast-path-implementation`
 

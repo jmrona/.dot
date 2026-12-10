@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 const skill = readFileSync(new URL('../skills/brainstorming-skip/SKILL.md', import.meta.url), 'utf8')
-const EXIT_PLAN_MODE_TEXT = "exiting plan mode (in OpenCode, present the design as the plan content; the user's explicit approval, given before you presented it or in reply to it, is the exit: once you have it, continue to the next step without waiting, and the mode-switch plugin moves the session to Build when the implementation skill loads)"
 const nextStepBody = skill.split('\n5. **')[1].split('\n6. **')[0]
 
 
@@ -11,9 +10,19 @@ test('skill no longer waits for the user to toggle out of plan mode with Tab', (
   assert.doesNotMatch(skill, /toggles out of plan mode with Tab/)
 })
 
-test('skill states the exit from plan mode as the plan content on eight lines', () => {
-  const linesWithExitText = skill.split('\n').filter((line) => line.includes(EXIT_PLAN_MODE_TEXT))
-  assert.equal(linesWithExitText.length, 8)
+test('skill defines the approval step once and refers to it by name', () => {
+  const definitions = skill.split('\n').filter((line) => line.startsWith('- **The approval step** means:'))
+  assert.equal(definitions.length, 1)
+  assert.ok(skill.split('the approval step').length - 1 >= 6)
+  assert.doesNotMatch(skill, /exiting plan mode \(in OpenCode/)
+})
+
+test('design skills never ask the user to press Tab', () => {
+  for (const name of ['brainstorming', 'brainstorming-standard', 'brainstorming-committee', 'brainstorming-skip']) {
+    const text = readFileSync(new URL(`../skills/${name}/SKILL.md`, import.meta.url), 'utf8')
+    assert.doesNotMatch(text, /pressing Tab|ask the user to enter plan mode/, name)
+    assert.match(text, /Never ask the user to press Tab/, name)
+  }
 })
 
 test('completion gate accepts an approval that already asked for implementation', () => {

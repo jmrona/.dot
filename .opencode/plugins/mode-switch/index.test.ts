@@ -96,7 +96,6 @@ test('targetAgentForSkill sends every design skill to plan', () => {
     'brainstorming',
     'brainstorming-standard',
     'brainstorming-committee',
-    'brainstorming-skip',
     'work-on-ticket',
   ]
 
@@ -105,8 +104,9 @@ test('targetAgentForSkill sends every design skill to plan', () => {
   }
 })
 
-test('targetAgentForSkill sends both implementation skills to build', () => {
+test('targetAgentForSkill sends the implementation skills and skip mode to build', () => {
   const implementationSkills: readonly string[] = [
+    'brainstorming-skip',
     'subagent-driven-development',
     'fast-path-implementation',
   ]

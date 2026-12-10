@@ -344,7 +344,6 @@ test('brainstorming modes hand off to implementation from plan mode without a ma
   for (const path of [
     'skills/brainstorming-standard/SKILL.md',
     'skills/brainstorming-committee/SKILL.md',
-    'skills/brainstorming-skip/SKILL.md',
   ]) {
     const skill = read(path)
 
@@ -352,6 +351,14 @@ test('brainstorming modes hand off to implementation from plan mode without a ma
     assert.match(skill, /mode-switch plugin moves the session to Build/, path)
     assert.match(skill, /Do not ask the user to switch agents unless the plugin reports that the switch failed/, path)
   }
+})
+
+test('skip mode runs in Build and gates the first edit on its approval step', () => {
+  const skill = read('skills/brainstorming-skip/SKILL.md')
+
+  assert.match(skill, /moves the session to Build when this skill loads/)
+  assert.match(skill, /edit no file until the user has approved the captured design/)
+  assert.match(skill, /Do not ask the user to switch agents unless the plugin reports that the switch failed/)
 })
 
 test('keeps the ticket-run exception on the skip bullet of the workflow rule', () => {

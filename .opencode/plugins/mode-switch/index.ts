@@ -2,11 +2,14 @@ const DESIGN_SKILL_IDS: readonly string[] = [
   'brainstorming',
   'brainstorming-standard',
   'brainstorming-committee',
-  'brainstorming-skip',
   'work-on-ticket',
 ]
 
+// brainstorming-skip goes to Build: the user chose skip because the design is
+// already agreed, and Plan's read-only prompt kept the model from handing off.
+// The skill's own approval step gates the first edit.
 const IMPLEMENTATION_SKILL_IDS: readonly string[] = [
+  'brainstorming-skip',
   'subagent-driven-development',
   'fast-path-implementation',
 ]

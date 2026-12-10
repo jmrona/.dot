@@ -20,7 +20,7 @@ Before running the procedure below, you **MUST** read both files using the read 
 
 ## Preconditions
 
-- You **MUST** be in plan mode before invoking this skill. Use `entering plan mode (in OpenCode, plan mode is toggled by the user pressing Tab; ask the user to enter plan mode before reviewing the design)` if you are not.
+- The mode-switch plugin moves the session to Plan when this skill loads. Never ask the user to press Tab.
 - This skill is invoked either directly or by the `brainstorming` router after the user selects committee mode.
 - Use this skill only when there are at least two meaningful design decisions to make. For trivial requests (a single config change, a one-line fix), `brainstorming-standard` is the right tool.
 
