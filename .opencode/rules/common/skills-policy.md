@@ -31,7 +31,6 @@ When the user wants understanding, not a code change:
 |---|---|
 | Learn a concept ("explain X", "que es X", "how does X work", "X vs Y"), including requests for brevity | `explain` |
 | A self-contained definition needed mid-task by another skill | `explain` |
-| Implement a ticket with guidance | `ticket-coach` |
 | A diagram, on a surface that renders it inline | `visual-explainer` |
 | `/tour`, or the words tour or walkthrough in any language | `code-tour` |
 

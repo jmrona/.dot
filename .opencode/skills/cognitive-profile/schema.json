@@ -83,7 +83,7 @@
 				"is_english_native": { "type": "boolean" },
 				"expressive_vagueness_baseline": {
 					"type": "boolean",
-					"description": "Self-reported answer to whether the user generally finds it hard to put technical thinking into words. Used by ticket-coach to calibrate how readily an ambiguous-sounding response is treated as a comprehension signal versus just this person's normal communication style — true raises the bar before something is flagged as ambiguous, so concise or imprecise phrasing isn't repeatedly mistaken for not understanding."
+					"description": "Self-reported answer to whether the user generally finds it hard to put technical thinking into words. Used by a consumer skill to calibrate how readily an ambiguous-sounding response is treated as a comprehension signal versus just this person's normal communication style — true raises the bar before something is flagged as ambiguous, so concise or imprecise phrasing isn't repeatedly mistaken for not understanding."
 				},
 				"response_language_variant": {
 					"type": "object",
@@ -95,7 +95,7 @@
 				},
 				"known_technologies": {
 					"type": "array",
-					"description": "Programming languages, frameworks, libraries and tools the user has worked with. Deliberately broader than just programming languages, so that ticket-coach can build analogies from any prior technology, not only language-to-language ones (e.g. 'this is like Redux, but for server state' is just as valid an anchor as a language comparison).",
+					"description": "Programming languages, frameworks, libraries and tools the user has worked with. Deliberately broader than just programming languages, so that a consumer skill can build analogies from any prior technology, not only language-to-language ones (e.g. 'this is like Redux, but for server state' is just as valid an anchor as a language comparison).",
 					"items": {
 						"type": "object",
 						"required": ["name", "type", "proficiency"],
@@ -130,7 +130,7 @@
 				},
 				"struggling_concepts": {
 					"type": "array",
-					"description": "Specific programming concepts the user has had genuine difficulty with, surfaced either through end-of-ticket reflection (ticket-coach §7) or inferred from a real blocker during a session (e.g. needing real code rather than pseudocode on the same concept repeatedly). Used to bring relevant concepts back deliberately in future tickets that touch them, rather than treating every ticket as isolated. This is NOT the same as cognitive_weights (how the user prefers to learn) — this is what topics, specifically.",
+					"description": "Specific programming concepts the user has had genuine difficulty with, surfaced either through end-of-ticket reflection (a consumer skill) or inferred from a real blocker during a session (e.g. needing real code rather than pseudocode on the same concept repeatedly). Used to bring relevant concepts back deliberately in future tickets that touch them, rather than treating every ticket as isolated. This is NOT the same as cognitive_weights (how the user prefers to learn) — this is what topics, specifically.",
 					"items": {
 						"type": "object",
 						"required": ["concept", "scope", "confidence", "date_added"],
@@ -176,12 +176,12 @@
 							"last_reinforced_date": {
 								"type": "string",
 								"format": "date",
-								"description": "The last date ticket-coach deliberately brought this concept back for reinforcement in a relevant ticket. Absent if it has never been reinforced yet."
+								"description": "The last date a consumer skill deliberately brought this concept back for reinforcement in a relevant ticket. Absent if it has never been reinforced yet."
 							},
 							"resolved": {
 								"type": "boolean",
 								"default": false,
-								"description": "Set true once the concept has been deliberately reinforced and gone well on a subsequent occasion (ticket-coach's judgement, not an automatic count). A resolved entry is kept for history rather than deleted, but ticket-coach stops actively bringing it back once true."
+								"description": "Set true once the concept has been deliberately reinforced and gone well on a subsequent occasion (the consumer skill's judgement, not an automatic count). A resolved entry is kept for history rather than deleted, but a consumer skill stops actively bringing it back once true."
 							}
 						},
 						"additionalProperties": false

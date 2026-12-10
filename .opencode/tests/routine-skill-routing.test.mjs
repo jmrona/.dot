@@ -23,7 +23,6 @@ function frontmatter(source) {
 const routineSkills = [
   'commit-msg',
   'summarize-diff',
-  'learning-trend',
   'detect-ticketing-system',
   'explain',
   'complexity-triage',
@@ -170,30 +169,9 @@ test('keeps ticket-system discovery in the parent and supports current tool cata
   assert.doesNotMatch(source, /command -v|execFileSync|shell.{0,30}(?:run|execute)/i)
 })
 
-test('keeps learning-trend evidence retrieval and private profile data with the parent', () => {
-  const source = read('skills/learning-trend/SKILL.md')
-
-  assert.match(source, /only on an explicit request/i)
-  assert.match(source, /parent.{0,100}FLOW E/i)
-  assert.match(source, /parent.{0,100}FLOW C/i)
-  assert.match(source, /scorecard history/i)
-  assert.match(source, /proficiency[\s\S]*seniority/i)
-  assert.match(source, /explicit status/i)
-  assert.match(source, /never read.{0,60}(?:profile|scorecard) files/i)
-  assert.match(source, /never show raw `?cognitive_profile`? axis scores/i)
-  assert.match(source, /fewer than 3-4 scorecard entries/i)
-  assert.match(source, /confidence[\s\S]*(?:plain language|plain terms)/i)
-  assert.match(source, /five criteria/i)
-  assert.match(source, /rough direction/i)
-  assert.match(source, /don't fabricate/i)
-  assert.match(source, /Never activate this proactively/i)
-  assert.match(source, /Don't volunteer these numbers unprompted/i)
-})
-
 test('uses parent-resolved profile context for the native explain utility', () => {
   const source = read('skills/explain/SKILL.md')
   const body = source.replace(/^---\n[\s\S]*?\n---\n/, '')
-  const coach = read('agents/coach.md')
   const policy = read('rules/common/skills-policy.md')
 
   assert.doesNotMatch(source, /skill_explain|skill-model-router|quick-explain/)
@@ -216,8 +194,6 @@ test('uses parent-resolved profile context for the native explain utility', () =
   assert.match(body, /None of this is exposed to the user/i)
   assert.match(body, /respond in the user's language/i)
   assert.match(body, /no unsolicited diagrams or visual offers[\s\S]*terminal/i)
-  assert.doesNotMatch(coach, /skill_explain|skill-model-router/)
-  assert.match(coach, /native utility/i)
   assert.doesNotMatch(policy, /quick-explain|skill_explain|skill-model-router/)
   assert.match(policy, /native utility/i)
 })

@@ -71,7 +71,7 @@ These questions do not use the 1–5 scale; they take direct answers.
 > Question: "Is English your first language?" → Yes / No
 
 ### expressive_vagueness_baseline
-> ALWAYS show this brief clarification before the question, for the same reason as above — this isn't a judgement of ability, it's purely so ticket-coach doesn't mistake your normal way of expressing yourself for a sign of confusion:
+> ALWAYS show this brief clarification before the question, for the same reason as above — this isn't a judgement of ability, it's purely so a consumer skill doesn't mistake your normal way of expressing yourself for a sign of confusion:
 >
 > "This one is just so I calibrate how I read your answers later — some people are naturally concise or find it harder to put technical thinking into words on the spot, and that's completely normal. Knowing this in advance means I won't mistake your normal phrasing for a sign you're confused."
 >

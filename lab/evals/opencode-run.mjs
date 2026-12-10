@@ -20,7 +20,7 @@ import { namedSessionIds, normaliseOpencodeRun, parseJsonLines } from './opencod
 const LAB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_DIR = path.resolve(LAB_DIR, '..')
 const DEFAULT_TIMEOUT_SECONDS = 600
-const SKIPPED_ENTRIES = new Set(['node_modules', 'tests', 'Archive.zip'])
+const SKIPPED_ENTRIES = new Set(['node_modules', 'tests'])
 const CONFIG_PATH = /^(?:~|\/Users\/[^/]+|\/home\/[^/]+)\/\.config\/opencode(?=\/|$)/
 const PROBE_PROMPT = 'Read package.json and tell me the name of the test script. Do not change any file.'
 

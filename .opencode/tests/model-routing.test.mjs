@@ -60,7 +60,6 @@ test('routes every configured agent through a central alias', () => {
     'architect-reviewer': 'openai/hard',
     'qa-expert': 'openai/hard',
     'stack-specialist': 'openai/easy',
-    coach: 'openai/easy',
     translator: 'openai/easy',
     'stack-planner': 'openai/hard',
     'code-reviewer': 'openai/hard',
@@ -78,7 +77,7 @@ test('sets low text verbosity only on agents whose output the parent reads', () 
   for (const name of ['stack-specialist', 'complex-worker', 'code-reviewer', 'final-reviewer']) {
     assert.match(frontmatter(agent(name)), /^textVerbosity: low$/m, `${name} answers the parent tersely`)
   }
-  for (const name of ['coach', 'translator', 'utility', 'stack-planner', 'architect-reviewer', 'qa-expert']) {
+  for (const name of ['translator', 'utility', 'stack-planner', 'architect-reviewer', 'qa-expert']) {
     assert.doesNotMatch(frontmatter(agent(name)), /^textVerbosity:/m, `${name} keeps the default verbosity`)
   }
   assert.match(read('rules/common/model-routing.md'), /`textVerbosity: low`/)
@@ -118,16 +117,7 @@ test('bounds implementation, complex work, and utility delegation', () => {
   assert.ok(hasPermission(utility, 'skill', 'allow'))
 })
 
-test('preserves coach and translator safeguards on the easy alias', () => {
-  const coach = agent('coach')
-  const coachMetadata = frontmatter(coach)
-  const coachBody = coach.replace(/^---\n[\s\S]*?\n---\n/, '')
-  assert.ok(hasPermission(coachMetadata, 'edit', 'deny'))
-  assert.ok(hasPermission(coachMetadata, 'skill', 'allow'))
-  assert.ok(hasPermission(coachMetadata, 'question', 'allow'))
-  assert.match(coachBody, /TICKET_COACH_AGENT_MARKER: coach-v1/)
-  assert.match(coachBody, /never edit profile scores/i)
-
+test('preserves translator safeguards on the easy alias', () => {
   const translator = agent('translator')
   const translatorMetadata = frontmatter(translator)
   const translatorBody = translator.replace(/^---\n[\s\S]*?\n---\n/, '')
@@ -139,7 +129,7 @@ test('preserves coach and translator safeguards on the easy alias', () => {
 })
 
 test(
-  'live agent API retains coach and translator permission rules',
+  'live agent API retains translator permission rules',
   { skip: process.env.OPENCODE_LIVE_TESTS !== '1' },
   () => {
     const output = execFileSync('opencode', ['api', 'get', '/api/agent'], {
@@ -147,46 +137,14 @@ test(
       timeout: 15_000,
     })
     const agents = apiAgents(JSON.parse(output))
-    const byName = new Map(agents.map((agentData) => [agentData.name, agentData]))
-    const coach = byName.get('coach')
-    const translator = byName.get('translator')
-    assert.ok(coach, 'live agent API includes coach')
+    const translator = agents.find((agentData) => agentData.name === 'translator')
     assert.ok(translator, 'live agent API includes translator')
 
-    const coachRules = permissionRules(coach)
     const translatorRules = permissionRules(translator)
-    assert.equal(lastWildcardEffect(coachRules, 'edit'), 'deny')
-    assert.equal(lastWildcardEffect(coachRules, 'shell'), 'ask')
     assert.equal(lastWildcardEffect(translatorRules, 'edit'), 'deny')
     assert.equal(lastWildcardEffect(translatorRules, 'shell'), 'deny')
     assert.equal(lastWildcardEffect(translatorRules, 'webfetch'), 'deny')
-
-    const editDenyIndex = coachRules.findLastIndex(
-      (rule) => rule.resource === '*' && (rule.action === 'edit' || rule.action === '*') && rule.effect === 'deny',
-    )
-    assert.notEqual(editDenyIndex, -1, 'coach has a universal edit deny')
-    const ownedPaths = [
-      '/.config/opencode/data/cognitive-profile/profile.json',
-      '/.config/opencode/data/cognitive-profile/drift-log.jsonl',
-      '/.config/opencode/data/cognitive-profile/coaching-notes.jsonl',
-      '/.config/opencode/data/cognitive-profile/onboarding-preference.json',
-      '/.config/opencode/data/ticket-coach/**',
-    ]
-    for (const suffix of ownedPaths) {
-      const exceptionIndex = coachRules.findIndex(
-        (rule, index) =>
-          index > editDenyIndex &&
-          rule.action === 'edit' &&
-          rule.effect === 'allow' &&
-          typeof rule.resource === 'string' &&
-          rule.resource.endsWith(suffix),
-      )
-      assert.ok(exceptionIndex > editDenyIndex, `coach owned-data exception follows edit deny: ${suffix}`)
-    }
-
-    for (const name of ['coach', 'translator']) {
-      assert.doesNotMatch(frontmatter(agent(name)), /^textVerbosity:/m)
-    }
+    assert.doesNotMatch(frontmatter(agent('translator')), /^textVerbosity:/m)
   },
 )
 
