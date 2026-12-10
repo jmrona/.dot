@@ -321,3 +321,44 @@ test('waveTestFirstEvidence reads evidence given as a string and ignores odd sha
   assert.equal(waveTestFirstEvidence(wave({ t1: null })), undefined)
   assert.equal(waveTestFirstEvidence([{ name: 'execute', input: { code: 'implement_wave' }, result: 'null' }]), undefined)
 })
+
+test('normaliseOpencodeRun reads the tool calls of a session export in time order', () => {
+  const parent = parseJsonLines(toolLine('prt_1', 'shell', { command: 'npm test' }, 'ok'))
+  const exported = { info: { id: 'ses_child' }, messages: [
+    { id: 'msg_1', type: 'assistant', agent: 'implementer', time: { created: 1 }, content: [
+      { type: 'text', text: 'Writing the test first.' },
+      { type: 'tool', id: 'call_1', name: 'write', state: { status: 'completed', input: { path: 'test/slug.test.mjs' }, content: [{ type: 'text', text: 'Wrote file' }] } },
+      { type: 'tool', id: 'call_2', name: 'shell', state: { status: 'completed', input: { command: 'node --test' }, content: [{ type: 'text', text: 'AssertionError' }] } },
+    ] },
+  ] }
+  const run = normaliseOpencodeRun([...parent, exported])
+  const child = run.timeline.filter((step) => step.agent === 'ses_child')
+  assert.deepEqual(child.map((step) => step.name), ['Write', 'Bash'])
+  assert.equal(child[0].input.file_path, 'test/slug.test.mjs')
+  assert.equal(child[1].result, 'AssertionError')
+  assert.equal(child[1].timestamp, new Date(1).toISOString())
+})
+
+test('modeTrail reads the agent of exported assistant messages', () => {
+  const exported = { messages: [{ type: 'assistant', agent: 'build', content: [] }, { type: 'assistant', agent: 'plan', content: [] }] }
+  assert.deepEqual(modeTrail([exported]).agents, ['build', 'plan'])
+})
+
+test('opencode-inspect pairs a run with the child file that names its session', async () => {
+  const { pairRuns, describeRun } = await import('./opencode-inspect.mjs')
+  const texts = {
+    'implementation-1-aaaa.ndjson': toolLine('prt_1', 'shell', { command: 'npm test' }, 'ok'),
+    'implementation-children-2-bbbb.ndjson': '{"info":{"parentID":"ses_1"}}',
+    'implementation-children-3-cccc.ndjson': '{"info":{"parentID":"ses_9"}}',
+    'implementation-parent-4-dddd.ndjson': '{}',
+  }
+  const pairs = pairRuns(Object.keys(texts), (file) => texts[file])
+  assert.equal(pairs.length, 1)
+  assert.equal(pairs[0].child, 'implementation-children-2-bbbb.ndjson')
+  const lines = describeRun([
+    { name: 'Write', input: { file_path: 'src/slug.mjs' }, result: '', agent: 'ses_child' },
+    { name: 'Bash', input: { command: 'npm test' }, result: '# pass 3\n# fail 0', isError: false, agent: 'parent' },
+  ])
+  assert.match(lines[0], /last edit: Write src\/slug\.mjs/)
+  assert.match(lines[1], /test \[lead\] PASS npm test/)
+})

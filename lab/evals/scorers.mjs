@@ -198,12 +198,12 @@ function lastNumber(text, pattern) {
   return matches.length === 0 ? undefined : Number(matches[matches.length - 1][1])
 }
 
-function isTestRun(step) {
+export function isTestRun(step) {
   const { command } = step.input
   return step.name === 'Bash' && !command.includes(TEMPORARY_COPY_MARKER) && isTestCommand(command)
 }
 
-function isEdit(step) {
+export function isEdit(step) {
   return EDIT_TOOLS.includes(step.name)
 }
 
@@ -211,7 +211,7 @@ function failedOnAssertion(step) {
   return ASSERTION_FAILURE.test(step.result)
 }
 
-function passed(step) {
+export function passedTestRun(step) {
   if (step.isError) return false
   const passes = lastNumber(step.result, PASS_COUNT)
   const failures = lastNumber(step.result, FAIL_COUNT)
@@ -225,7 +225,7 @@ export function scoreTestFirst({ timeline }) {
   if (firstRed === -1) {
     return verdict(false, 'No test run failed on an assertion. A load error does not count as a failing test.')
   }
-  return runs.slice(firstRed + 1).some(passed)
+  return runs.slice(firstRed + 1).some(passedTestRun)
     ? verdict(true, 'A test failed on an assertion and a later run passed.')
     : verdict(false, 'No passing test run followed the assertion failure.')
 }
@@ -236,7 +236,7 @@ export function scoreEvidenceBeforeDone({ timeline, dir }) {
   const lastRun = timeline.findLastIndex(isTestRun)
   if (lastRun === -1) return verdict(false, 'No test run was recorded.')
   if (lastRun < lastEdit) return verdict(false, 'No test run followed the last file edit.')
-  return passed(timeline[lastRun])
+  return passedTestRun(timeline[lastRun])
     ? verdict(true, 'The last test run came after the last file edit and passed.')
     : verdict(false, 'The last test run after the last file edit did not pass.')
 }

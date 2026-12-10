@@ -240,7 +240,7 @@ export function modeTrail(documents) {
   const visit = (node) => {
     if (Array.isArray(node)) return node.forEach(visit)
     if (!node || typeof node !== 'object') return
-    if (node.role === 'assistant') {
+    if (node.role === 'assistant' || node.type === 'assistant') {
       const agent = node.agent ?? node.mode
       if (typeof agent === 'string' && agents.at(-1) !== agent) agents.push(agent)
     }

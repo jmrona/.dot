@@ -129,8 +129,40 @@ function findSessionId(lines) {
   return undefined
 }
 
+// `opencode session export` stores a tool call as a content item of an
+// assistant message: { type: 'tool', name, state: { status, input, content } },
+// without `tool`, `sessionID` or a start time. Turn each one into a run-stream
+// tool part so child sessions reach the timeline in time order.
+function exportedToolParts(node, sessionID) {
+  if (node.type !== 'assistant' || !Array.isArray(node.content)) return []
+  const created = node.time?.created
+  return node.content
+    .filter((item) => item && item.type === 'tool' && typeof item.name === 'string' && item.state && typeof item.state === 'object')
+    .map((item) => ({
+      id: item.id,
+      type: 'tool',
+      tool: item.name,
+      sessionID: node.sessionID ?? sessionID,
+      state: {
+        ...item.state,
+        output: item.state.output ?? contentText(item.state.content),
+        time: { ...item.state.time, start: item.state.time?.start ?? created },
+      },
+    }))
+}
+
+function contentText(content) {
+  if (!Array.isArray(content)) return undefined
+  return content.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('\n')
+}
+
+function exportedParts(line) {
+  const sessionID = line?.info?.id ?? line?.id
+  return [...walk(line)].flatMap((node) => exportedToolParts(node, typeof sessionID === 'string' ? sessionID : undefined))
+}
+
 export function normaliseOpencodeRun(lines) {
-  const nodes = lines.flatMap((line) => [...walk(line)])
+  const nodes = [...lines.flatMap((line) => [...walk(line)]), ...lines.flatMap(exportedParts)]
   const steps = latestById(nodes.filter(isToolPart))
     .map(toStep)
     .map((step, index) => ({ step, index }))
