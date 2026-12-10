@@ -1,6 +1,6 @@
 ---
 name: todo-lists
-description: How to plan, structure and maintain the session todo list with todowrite, including a two-level numbering convention for sub-items, how to add sub-items mid-task, and how to lay out waves of parallel tasks. Use this whenever a task needs more than a couple of steps, whenever you are about to call todowrite, whenever you finish a step and need to update progress, and whenever new sub-steps appear while you are already working. Also use it when the user asks to break a task down, to add sub-tasks, or to show the plan.
+description: "Plans and maintains the todowrite list: two-level numbering, sub-items added mid-task and waves of parallel tasks. Use it for tasks with more than a couple of steps, before calling todowrite, and when the user asks to break a task down or show the plan."
 license: MIT
 compatibility: opencode
 ---

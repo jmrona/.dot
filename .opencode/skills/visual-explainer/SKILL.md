@@ -1,6 +1,6 @@
 ---
 name: visual-explainer
-description: Turns a described flow, sequence, architecture, repo/file structure, state machine, or other structural concept into an inline SVG, an animated canvas, or a self-contained interactive HTML page, and delivers it portably across Claude Code and OpenCode. Use this whenever another skill (e.g. `explain`, `code-tour`) or the user directly needs a diagram, flow chart, architecture sketch, or interactive visual to accompany a text explanation — don't build one ad hoc. Triggers on "diagram this", "visualise this", "show me the flow", "draw the architecture", or when a calling skill has already decided a visual would help and needs one produced and shown. Also owns Tour mode, the multi-stop interactive HTML page format that `code-tour` renders its walkthroughs into.
+description: "Draws a flow, sequence, architecture, file structure or state machine as an inline SVG, an animated canvas or an interactive HTML page. Use it when the user or a skill such as `explain` needs a diagram ('diagram this', 'show me the flow', 'draw the architecture'). Also owns Tour mode, the page format of `code-tour`."
 ---
 
 # Visual Explainer

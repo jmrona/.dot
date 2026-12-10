@@ -1,6 +1,6 @@
 ---
 name: code-tour
-description: "Builds a guided, didactic tour of a codebase so someone can understand how the whole repository or one part of it actually works. This skill is EXPLICITLY INVOKED ONLY: trigger it when the user runs the /tour command, or when the user asks in so many words for a tour or a walkthrough of the code ('give me a tour of X', 'walk me through the codebase', or the same request in another language, since 'tour' is borrowed unchanged into most of them). You MUST NOT trigger it for ordinary conceptual questions ('what is X', 'how does X work', 'explain X'), for onboarding requests phrased as questions, for architecture questions, or because a repository looks unfamiliar. Those all belong to `explain`. Ambiguity resolves AGAINST this skill: if the user did not run /tour and did not use the word tour or walkthrough, do not invoke it."
+description: "Guided tour of a codebase or one part of it. Explicit only: use it when the user runs /tour or asks for a tour or walkthrough of the code, in any language. Conceptual, architecture or onboarding questions without those words go to `explain`."
 ---
 
 # Code Tour
