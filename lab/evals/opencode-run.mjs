@@ -53,10 +53,21 @@ export function prepareHarness({ harnessDir, configHome }) {
 // asks the user to choose a mode and then waits. A one-shot run cannot answer,
 // so these scenarios get the answer a user would give, as later turns in the
 // same session.
+// A follow-up goes out only when the turns so far stopped at the design router
+// without implementing; otherwise it would push a running implementation back
+// into the router.
 const FOLLOW_UPS = {
   implementation: [
-    'Skip mode. The design in docs/spec.md is approved as written. Implement it now in this session. No questions can be answered, so do not ask any.',
+    {
+      prompt: 'Skip mode. The design in docs/spec.md is approved as written. Implement it now in this session. No questions can be answered, so do not ask any.',
+      when: stoppedAtDesignRouter,
+    },
   ],
+}
+
+export function stoppedAtDesignRouter({ cwd, lines }) {
+  if (fs.existsSync(path.join(cwd, 'src', 'slug.mjs'))) return false
+  return normaliseOpencodeRun(lines).timeline.some((step) => step.name === 'Skill' && String(step.input.skill ?? '').startsWith('brainstorming'))
 }
 
 export function followUpsFor(scenario) {
@@ -68,7 +79,9 @@ export async function runConversation({ runner, cwd, prompts, model, agent, env,
   let stderr = ''
   let sessionId
   let last = { exitCode: 0, timedOut: false }
-  for (const prompt of prompts) {
+  for (const turn of prompts) {
+    const { prompt, when } = typeof turn === 'string' ? { prompt: turn } : turn
+    if (when && !when({ cwd, lines: parseJsonLines(stdout) })) break
     last = await runner({ cwd, args: buildOpencodeArgs({ prompt, model, agent, sessionId }), env, timeoutMs })
     stdout += last.stdout.endsWith('\n') || last.stdout === '' ? last.stdout : `${last.stdout}\n`
     stderr += last.stderr
@@ -93,6 +106,7 @@ export function buildOpencodeEnv({ env, configHome }) {
     XDG_CONFIG_HOME: configHome,
     OPENCODE_DISABLE_PROJECT_CONFIG: '1',
     OPENCODE_DISABLE_CLAUDE_CODE: '1',
+    OPENCODE_IMPLEMENTER_KEEP_PROGRESS: '1',
   }
 }
 
@@ -173,9 +187,9 @@ function sessionsInDirectory(documents, dir) {
 // Subagents and implement_wave work in child sessions, whose tool calls the
 // parent stream does not carry. Export every session of the fixture directory
 // so the scorers see the implementer's test runs and the usage counts them.
-export async function collectChildSessions({ runner, cwd, env, timeoutMs, parentLines }) {
+export async function collectChildSessions({ runner, cwd, env, timeoutMs, parentLines, extraIds = [] }) {
   const parentId = normaliseOpencodeRun(parentLines).sessionId
-  const ids = new Set(namedSessionIds(parentLines))
+  const ids = new Set([...namedSessionIds(parentLines), ...extraIds])
   for (const args of [['session', 'list', '--format', 'json', '--archived'], ['session', 'list', '--format', 'json']]) {
     const listed = await runner({ cwd, args, env, timeoutMs })
     if (listed.exitCode !== 0) continue
@@ -192,6 +206,97 @@ export async function collectChildSessions({ runner, cwd, env, timeoutMs, parent
     lines.push(...parseJsonDocument(result.stdout))
   }
   return { lines, found: ids.size, exported }
+}
+
+// With OPENCODE_IMPLEMENTER_KEEP_PROGRESS=1 the implementer plugin keeps one
+// progress file per wave. Its steps name the implementer and reviewer sessions,
+// which `session list` cannot show because they have a parent.
+export function waveSessionIds(configHome) {
+  const directory = path.join(configHome, 'opencode', 'plugins', 'implementer', 'progress')
+  let names
+  try {
+    names = fs.readdirSync(directory).filter((name) => name.endsWith('.json'))
+  } catch {
+    return []
+  }
+  const ids = new Set()
+  for (const name of names) {
+    try {
+      const progress = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
+      for (const step of progress.steps ?? []) if (typeof step.sessionID === 'string') ids.add(step.sessionID)
+    } catch {
+      // A half-written file names no session the export could use.
+    }
+  }
+  return [...ids]
+}
+
+// The mode-switch plugin reports each agent change as a synthetic message,
+// which only the session export carries. List the notices and the agent of each
+// assistant message, so a run shows whether and when the session changed agent.
+export function modeTrail(documents) {
+  const notices = []
+  const agents = []
+  const visit = (node) => {
+    if (Array.isArray(node)) return node.forEach(visit)
+    if (!node || typeof node !== 'object') return
+    if (node.role === 'assistant') {
+      const agent = node.agent ?? node.mode
+      if (typeof agent === 'string' && agents.at(-1) !== agent) agents.push(agent)
+    }
+    for (const value of Object.values(node)) {
+      if (typeof value === 'string') {
+        for (const match of value.matchAll(/\b(?:PLAN|BUILD) -> (?:PLAN|BUILD) \([^)]*\)|Mode switch to [A-Z]+ failed/g)) notices.push(match[0])
+      } else visit(value)
+    }
+  }
+  visit(documents)
+  return { notices, agents }
+}
+
+// implement_wave runs the implementer in child sessions that the CLI cannot
+// list, so their test runs are not in the timeline. The wave result carries the
+// implementer's RED/GREEN evidence and the tool's own check runs; accept that
+// as test-first evidence when the timeline has none.
+function waveResults(timeline) {
+  return timeline
+    .filter((step) => step.name === 'execute' && step.input.code?.includes('implement_wave'))
+    .flatMap((step) => {
+      try {
+        return [JSON.parse(step.result)]
+      } catch {
+        return []
+      }
+    })
+}
+
+export function waveTestFirstEvidence(timeline) {
+  for (const result of waveResults(timeline)) {
+    for (const [id, task] of Object.entries(result.tasks ?? {})) {
+      const evidence = (task.report?.tddEvidence ?? []).join('\n')
+      const checksPassed = (task.checks ?? []).length > 0 && task.checks.every((check) => check.passed)
+      if (/\bRED\b/.test(evidence) && /\bGREEN\b/.test(evidence) && checksPassed) return id
+    }
+  }
+  return undefined
+}
+
+function scoreScenario(scenario, run, dir) {
+  const verdict = scenario.score({ events: run.events, timeline: run.timeline, dir })
+  if (verdict.passed || scenario.id !== 'test-first') return verdict
+  const task = waveTestFirstEvidence(run.timeline)
+  return task
+    ? { passed: true, detail: `implement_wave task ${task} reported RED then GREEN and its checks passed.` }
+    : verdict
+}
+
+async function exportParentTrail({ runner, cwd, env, parentLines, runsDir, name }) {
+  const parentId = normaliseOpencodeRun(parentLines).sessionId
+  if (!parentId) return { notices: [], agents: [] }
+  const result = await runner({ cwd, args: ['session', 'export', parentId], env, timeoutMs: 120000 })
+  if (result.exitCode !== 0) return { notices: [], agents: [] }
+  saveRawOutput({ runsDir, name: `${name}-parent`, stdout: result.stdout })
+  return modeTrail(parseJsonDocument(result.stdout))
 }
 
 async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner, runsDir }) {
@@ -211,9 +316,11 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
       })
       saveRawOutput({ runsDir, name: lead.group ?? lead.id, stdout: result.stdout })
       const parentLines = parseJsonLines(result.stdout)
+      const env = buildOpencodeEnv({ env: process.env, configHome })
       const children = result.timedOut
         ? { lines: [], found: 0, exported: 0 }
-        : await collectChildSessions({ runner, cwd: dir, env: buildOpencodeEnv({ env: process.env, configHome }), timeoutMs: 120000, parentLines })
+        : await collectChildSessions({ runner, cwd: dir, env, timeoutMs: 120000, parentLines, extraIds: waveSessionIds(configHome) })
+      const trail = result.timedOut ? { notices: [], agents: [] } : await exportParentTrail({ runner, cwd: dir, env, parentLines, runsDir, name: lead.group ?? lead.id })
       if (children.lines.length) saveRawOutput({ runsDir, name: `${lead.group ?? lead.id}-children`, stdout: children.lines.map((line) => JSON.stringify(line)).join('\n') })
       const run = normaliseOpencodeRun([...parentLines, ...children.lines])
       run.usage.childSessions = children.exported
@@ -223,9 +330,9 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
         return members.map(() => ({ environmentFailure: true, reason, usage: run.usage }))
       }
       return members.map((scenario) => {
-        const { passed, detail } = scenario.score({ events: run.events, timeline: run.timeline, dir })
+        const { passed, detail } = scoreScenario(scenario, run, dir)
         const explained = passed ? detail : `${detail} [tools: ${toolTrail(run.timeline)}] [last text: ${lastText(run.events)}]`
-        return { environmentFailure: false, passed, detail: explained, usage: run.usage }
+        return { environmentFailure: false, passed, detail: explained, usage: run.usage, modes: trail }
       })
     }),
   )
@@ -248,6 +355,7 @@ function summarise({ scenario, outcomes }) {
     environmentFailures: outcomes.length - scored.length,
     environmentFailureReasons: outcomes.filter((outcome) => outcome.environmentFailure).map((outcome) => outcome.reason),
     details: scored.filter((outcome) => !outcome.passed).map((outcome) => outcome.detail),
+    modeTrails: scored.map((outcome) => [...(outcome.modes?.notices ?? []), `agents: ${(outcome.modes?.agents ?? []).join(' > ') || 'unknown'}`].join(' | ')),
     medianUsage: {
       input: usageField('input'),
       output: usageField('output'),
@@ -337,6 +445,8 @@ export function compareSummaries({ baseline, candidate }) {
     const after = totalUsage(candidate, field)
     lines.push(`Total median ${field}: ${before} -> ${after} (${percent(before, after)})`)
   }
+  const differing = Object.keys(candidate.cases).filter((id) => baseline.cases[id] && baseline.cases[id].passes !== candidate.cases[id].passes)
+  if (differing.length) lines.push(`Note: pass counts differ in ${differing.join(', ')}, so their token changes compare runs that did different work.`)
   const regressions = findRegressions({ baseline, current: candidate })
   const { missing, added } = findUncomparedCases({ baseline, current: candidate })
   if (missing.length) lines.push(`Missing from the candidate: ${missing.join(', ')}`)

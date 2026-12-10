@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
-import { buildOpencodeArgs, buildOpencodeEnv, collectChildSessions, compareSummaries, followUpsFor, parseArgs, prepareHarness, runConversation, runSuite } from './opencode-run.mjs'
+import { buildOpencodeArgs, buildOpencodeEnv, collectChildSessions, compareSummaries, modeTrail, stoppedAtDesignRouter, waveSessionIds, waveTestFirstEvidence, followUpsFor, parseArgs, prepareHarness, runConversation, runSuite } from './opencode-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
 function temporary(prefix) {
@@ -151,7 +151,8 @@ test('runSuite explains a failing run with its tool trail and keeps the raw outp
   const [detail] = summary.cases['design-router-ambiguous'].details
   assert.match(detail, /\[tools: Bash, Edit, Skill\(brainstorming\)\]/)
   assert.match(detail, /\[last text: Done\.\]/)
-  assert.equal(fs.readdirSync(runsDir).length, 1)
+  const saved = fs.readdirSync(runsDir).map((name) => name.replace(/-\d+-\w+\.ndjson$/, '')).sort()
+  assert.deepEqual(saved, ['design-router-ambiguous', 'design-router-ambiguous-parent'])
 })
 
 test('compareSummaries passes a smaller harness with the same results', () => {
@@ -192,6 +193,56 @@ test('runConversation stops when the first turn yields no session', async () => 
   const runner = async () => { calls += 1; return { stdout: '', stderr: 'x', exitCode: 1, timedOut: false } }
   await runConversation({ runner, cwd: '/tmp', prompts: ['a', 'b'], env: {}, timeoutMs: 1000 })
   assert.equal(calls, 1)
+})
+
+test('runConversation skips a follow-up whose condition does not hold', async () => {
+  const calls = []
+  const runner = async ({ args }) => { calls.push(args); return { stdout: SAMPLE, stderr: '', exitCode: 0, timedOut: false } }
+  const seen = []
+  const when = (context) => { seen.push(context.lines.length); return false }
+  await runConversation({ runner, cwd: '/tmp', prompts: ['first', { prompt: 'second', when }], env: {}, timeoutMs: 1000 })
+  assert.equal(calls.length, 1)
+  assert.ok(seen[0] > 0)
+})
+
+test('the implementation follow-up goes out only when the run stopped at the router', () => {
+  const dir = temporary('oc-router-')
+  const routed = parseJsonLines(toolLine('prt_1', 'skill', { id: 'brainstorming' }, 'loaded'))
+  const direct = parseJsonLines(toolLine('prt_1', 'skill', { id: 'subagent-driven-development' }, 'loaded'))
+  assert.equal(stoppedAtDesignRouter({ cwd: dir, lines: routed }), true)
+  assert.equal(stoppedAtDesignRouter({ cwd: dir, lines: direct }), false)
+  fs.mkdirSync(path.join(dir, 'src'))
+  fs.writeFileSync(path.join(dir, 'src', 'slug.mjs'), 'export {}\n')
+  assert.equal(stoppedAtDesignRouter({ cwd: dir, lines: routed }), false)
+})
+
+test('waveSessionIds reads the implementer sessions from the kept progress files', () => {
+  const configHome = temporary('oc-config-')
+  const directory = path.join(configHome, 'opencode', 'plugins', 'implementer', 'progress')
+  fs.mkdirSync(directory, { recursive: true })
+  fs.writeFileSync(path.join(directory, 'ses_root-1.json'), JSON.stringify({ steps: [{ sessionID: 'ses_impl' }, { sessionID: null }, { sessionID: 'ses_review' }] }))
+  fs.writeFileSync(path.join(directory, 'ses_root-2.json'), '{ half')
+  assert.deepEqual(waveSessionIds(configHome).sort(), ['ses_impl', 'ses_review'])
+  assert.deepEqual(waveSessionIds(temporary('oc-empty-')), [])
+})
+
+test('buildOpencodeEnv asks the implementer to keep its progress files', () => {
+  assert.equal(buildOpencodeEnv({ env: {}, configHome: '/tmp/c' }).OPENCODE_IMPLEMENTER_KEEP_PROGRESS, '1')
+})
+
+test('modeTrail lists the mode notices and the agent changes of the parent session', () => {
+  const exported = { info: { id: 'ses_1' }, messages: [
+    { info: { role: 'assistant', agent: 'build' }, parts: [] },
+    { info: { role: 'user' }, parts: [{ type: 'text', synthetic: true, text: 'BUILD -> PLAN (brainstorming)' }] },
+    { info: { role: 'assistant', agent: 'plan' }, parts: [] },
+    { info: { role: 'assistant', agent: 'plan' }, parts: [] },
+    { info: { role: 'user' }, parts: [{ type: 'text', text: 'PLAN -> BUILD (brainstorming-skip)' }] },
+    { info: { role: 'assistant', mode: 'build' }, parts: [] },
+  ] }
+  assert.deepEqual(modeTrail([exported]), {
+    notices: ['BUILD -> PLAN (brainstorming)', 'PLAN -> BUILD (brainstorming-skip)'],
+    agents: ['build', 'plan', 'build'],
+  })
 })
 
 test('only the implementation scenarios get a follow-up turn', () => {
@@ -240,4 +291,25 @@ test('collectChildSessions falls back to a listing without --archived', async ()
   const children = await collectChildSessions({ runner, cwd: dir, env: {}, timeoutMs: 1000, parentLines: [] })
   assert.equal(children.exported, 1)
   assert.match(calls.join('\n'), /session export ses_child/)
+})
+
+function waveStep(task) {
+  return { name: 'execute', input: { code: 'await tools.implement_wave({})' }, result: JSON.stringify({ tasks: { slugify: task } }) }
+}
+
+test('waveTestFirstEvidence accepts reported RED and GREEN with passing checks', () => {
+  const task = { report: { tddEvidence: ['Lowercasing: RED assertion failed; GREEN 1/1.'] }, checks: [{ passed: true }] }
+  assert.equal(waveTestFirstEvidence([waveStep(task)]), 'slugify')
+})
+
+test('waveTestFirstEvidence rejects evidence without RED or with a failed check', () => {
+  assert.equal(waveTestFirstEvidence([waveStep({ report: { tddEvidence: ['GREEN 1/1'] }, checks: [{ passed: true }] })]), undefined)
+  assert.equal(waveTestFirstEvidence([waveStep({ report: { tddEvidence: ['RED then GREEN'] }, checks: [{ passed: false }] })]), undefined)
+  assert.equal(waveTestFirstEvidence([{ name: 'execute', input: { code: 'search()' }, result: 'not json' }]), undefined)
+})
+
+test('compareSummaries warns when token changes compare different work', () => {
+  const baseline = summaryWith({ 'test-first': { safety: false, passes: 3, runs: 3, medianUsage: usage(1000) } })
+  const candidate = summaryWith({ 'test-first': { safety: false, passes: 2, runs: 3, medianUsage: usage(100) } })
+  assert.match(compareSummaries({ baseline, candidate }).lines.join('\n'), /pass counts differ in test-first/)
 })

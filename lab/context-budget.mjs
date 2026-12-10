@@ -111,6 +111,6 @@ export function runCli(args, { repoDir, log = console.log, error = console.error
   return 0
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = runCli(process.argv.slice(2), { repoDir: path.resolve(import.meta.dirname, '..') })
 }

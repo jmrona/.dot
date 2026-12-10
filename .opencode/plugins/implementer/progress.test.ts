@@ -11,6 +11,7 @@ import {
   createProgressRecorder,
   finishGate,
   finishStep,
+  keepsProgressFiles,
   progressFilePath,
   startGate,
   startStep,
@@ -293,6 +294,28 @@ describe('createProgressRecorder', () => {
 
     assert.ok(warnings.at(-1)?.includes(path))
   })
+
+  it('keeps the last state in the file on remove when asked to keep it', async () => {
+    const directory = await createDirectory()
+    const path = join(directory, 'root.json')
+    const recorder = createProgressRecorder(path, startWave('root', 100), () => undefined, true)
+    void recorder.update((progress) => startStep(progress, implementStep, 110))
+
+    await recorder.remove()
+    await recorder.update((progress) => startGate(progress, 200))
+
+    const kept = await readProgress(path)
+    assert.equal(kept.steps.length, 1)
+    assert.equal(kept.gate.state, 'pending')
+  })
+})
+
+describe('keepsProgressFiles', () => {
+  it('keeps the files only when the eval variable is 1', () => {
+    assert.equal(keepsProgressFiles({ OPENCODE_IMPLEMENTER_KEEP_PROGRESS: '1' }), true)
+    assert.equal(keepsProgressFiles({ OPENCODE_IMPLEMENTER_KEEP_PROGRESS: '0' }), false)
+    assert.equal(keepsProgressFiles({}), false)
+  })
 })
 
 describe('clearProgressFiles', () => {
@@ -305,6 +328,15 @@ describe('clearProgressFiles', () => {
     await clearProgressFiles(directory, () => undefined)
 
     assert.deepEqual(await readdir(directory), ['keep.txt'])
+  })
+
+  it('removes nothing when asked to keep the files', async () => {
+    const directory = await createDirectory()
+    await writeFile(join(directory, 'one.json'), '{}')
+
+    await clearProgressFiles(directory, () => undefined, true)
+
+    assert.deepEqual(await readdir(directory), ['one.json'])
   })
 
   it('accepts a missing directory without warning', async () => {

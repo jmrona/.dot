@@ -18,6 +18,14 @@ export function progressFilePath(directory: string, rootSessionID: string): stri
   return join(directory, `${rootSessionID}.json`)
 }
 
+// The opencode evals read the finished progress files to find the implementer
+// sessions, which the CLI cannot list. Only the eval runner sets this variable.
+export const KEEP_PROGRESS_VARIABLE = 'OPENCODE_IMPLEMENTER_KEEP_PROGRESS'
+
+export function keepsProgressFiles(env: Readonly<Record<string, string | undefined>>): boolean {
+  return env[KEEP_PROGRESS_VARIABLE] === '1'
+}
+
 export function startWave(rootSessionID: string, now: number): WaveProgress {
   return {
     version: PROGRESS_VERSION,
@@ -63,6 +71,7 @@ export function createProgressRecorder(
   path: string,
   initial: WaveProgress,
   warn: (message: string) => void,
+  keep = false,
 ): ProgressRecorder {
   let latest = initial
   let isRemoved = false
@@ -90,7 +99,7 @@ export function createProgressRecorder(
     },
     remove(): Promise<void> {
       isRemoved = true
-      return enqueue(() => removeFile(path, warn))
+      return keep ? queue : enqueue(() => removeFile(path, warn))
     },
   }
 }
@@ -98,7 +107,11 @@ export function createProgressRecorder(
 export async function clearProgressFiles(
   directory: string,
   warn: (message: string) => void,
+  keep = false,
 ): Promise<void> {
+  if (keep) {
+    return
+  }
   try {
     const names = await readdir(directory)
     const staleNames = names.filter((name) => name.endsWith('.json') || name.endsWith('.tmp'))

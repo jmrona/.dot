@@ -8,7 +8,7 @@ import { createSlotSemaphore, type SlotSemaphore } from '../rate-guard/semaphore
 import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
 import { runGate, type GateInput, type GateResult } from './gate.ts'
 import { assessWaveSafety } from './safety.ts'
-import { clearProgressFiles, createProgressRecorder, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
+import { clearProgressFiles, createProgressRecorder, keepsProgressFiles, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
 import { DEFAULT_MAX_WAVE_SIZE, planWave, type WavePlan } from './wave-plan.ts'
 import { runWave, type PromptTemplates, type WaveResult } from './wave-runner.ts'
 
@@ -169,10 +169,14 @@ const MISSING_DIRECTORY_REASON =
   'The root session reports no working directory in session.get location.directory. Start the wave from a session that has a project directory.'
 
 function createWaveProgressRecorder(dependencies: ImplementWaveDependencies, context: ImplementWaveContext): ProgressRecorder {
+  const startedAt = Date.now()
+  const keep = keepsProgressFiles(process.env)
+  const fileName = keep ? `${context.sessionID}-${startedAt}` : context.sessionID
   return createProgressRecorder(
-    progressFilePath(dependencies.progressDirectory, context.sessionID),
-    startWave(context.sessionID, Date.now()),
+    progressFilePath(dependencies.progressDirectory, fileName),
+    startWave(context.sessionID, startedAt),
     console.warn,
+    keep,
   )
 }
 
@@ -298,7 +302,7 @@ async function setup(api: ImplementerApi): Promise<void> {
   const limit = await loadHardLimit(configPath, console.warn)
   const semaphore = createSlotSemaphore(limit, (sessionID) => isSessionAlive(api, sessionID))
   const prompts = await readPromptTemplates(PROMPT_TEMPLATE_DIRECTORY)
-  await clearProgressFiles(PROGRESS_DIRECTORY, console.warn)
+  await clearProgressFiles(PROGRESS_DIRECTORY, console.warn, keepsProgressFiles(process.env))
   const { Schema } = await import('effect')
   await registerImplementWave(
     { api, semaphore, prompts, runGate, progressDirectory: PROGRESS_DIRECTORY, maxWaveSize: limit },

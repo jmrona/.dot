@@ -179,7 +179,7 @@ The plugin has no other setting. The model of each tier, wave width and timeouts
 
 ## State
 
-The plugin writes a temporary wave progress file and removes it when the wave ends. TDD history and semaphore state live in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
+The plugin writes a temporary wave progress file and removes it when the wave ends. The opencode evals set `OPENCODE_IMPLEMENTER_KEEP_PROGRESS=1`, which keeps one file per wave so they can export the implementer sessions. TDD history and semaphore state live in memory. The child sessions are ordinary opencode sessions, and the tasks edit the working tree.
 
 ## Installation
 
