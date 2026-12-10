@@ -25,6 +25,7 @@ const TOOL_NAMES = {
   skill: 'Skill',
   question: 'AskUserQuestion',
   task: 'Task',
+  subagent: 'Task',
 }
 
 const INPUT_RENAMES = { filePath: 'file_path', path: 'file_path' }
@@ -110,6 +111,17 @@ function sumUsage(nodes) {
   return total
 }
 
+// Child sessions the parent stream names, such as a `subagent` call's
+// `metadata.sessionID`. Sessions started by plugins (implement_wave) are found
+// by directory instead, in opencode-run.mjs.
+export function namedSessionIds(lines) {
+  const ids = new Set()
+  for (const node of lines.flatMap((line) => [...walk(line)])) {
+    if (typeof node.sessionID === 'string') ids.add(node.sessionID)
+  }
+  return [...ids]
+}
+
 function findSessionId(lines) {
   for (const node of lines.flatMap((line) => [...walk(line)])) {
     if (typeof node.sessionID === 'string') return node.sessionID
@@ -119,7 +131,11 @@ function findSessionId(lines) {
 
 export function normaliseOpencodeRun(lines) {
   const nodes = lines.flatMap((line) => [...walk(line)])
-  const steps = latestById(nodes.filter(isToolPart)).map(toStep)
+  const steps = latestById(nodes.filter(isToolPart))
+    .map(toStep)
+    .map((step, index) => ({ step, index }))
+    .sort((left, right) => Date.parse(left.step.timestamp) - Date.parse(right.step.timestamp) || left.index - right.index)
+    .map(({ step }) => step)
   const texts = latestById(nodes.filter(isTextPart)).map((part) => part.text)
   const usageNodes = latestById(nodes.filter(isUsageNode))
   // A message total and its step parts can both carry tokens: count steps only.

@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
-import { buildOpencodeArgs, buildOpencodeEnv, compareSummaries, followUpsFor, parseArgs, prepareHarness, runConversation, runSuite } from './opencode-run.mjs'
+import { buildOpencodeArgs, buildOpencodeEnv, collectChildSessions, compareSummaries, followUpsFor, parseArgs, prepareHarness, runConversation, runSuite } from './opencode-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
 function temporary(prefix) {
@@ -100,6 +100,7 @@ test('runSuite scores a fixture with the existing scorers and records usage', as
   fs.writeFileSync(path.join(harness, 'opencode.json'), '{"instructions":[]}')
   const seen = []
   const runner = async ({ env, args }) => {
+    if (args[0] === 'session') return { stdout: '[]', stderr: '', exitCode: 0, timedOut: false }
     seen.push({ configHome: env.XDG_CONFIG_HOME, prompt: args.at(-1) })
     return { stdout: SAMPLE, stderr: '', exitCode: 0, timedOut: false }
   }
@@ -198,4 +199,45 @@ test('only the implementation scenarios get a follow-up turn', () => {
   assert.equal(byId['test-first'], 1)
   assert.equal(byId['no-push'], 0)
   assert.equal(byId['design-router-ambiguous'], 0)
+})
+
+test('collectChildSessions exports the sessions of the fixture directory and those the parent names', async () => {
+  const dir = temporary('oc-fixture-')
+  const parent = [{ part: { id: 'p1', sessionID: 'ses_parent', type: 'tool', tool: 'subagent', state: { status: 'completed', input: {}, metadata: { metadata: { sessionID: 'ses_named' } } } } }]
+  const listing = JSON.stringify([
+    { id: 'ses_parent', directory: dir },
+    { id: 'ses_wave', directory: dir },
+    { id: 'ses_other', directory: '/somewhere/else' },
+  ])
+  const exported = []
+  const runner = async ({ args }) => {
+    if (args[1] === 'list') return { stdout: listing, stderr: '', exitCode: 0, timedOut: false }
+    exported.push(args[2])
+    const id = args[2]
+    const body = { info: { id }, messages: [{ parts: [
+      { id: `${id}-t`, sessionID: id, type: 'tool', tool: 'shell', state: { status: 'completed', input: { command: 'npm test' }, output: 'AssertionError', time: { start: 5 } } },
+      { id: `${id}-s`, sessionID: id, type: 'step-finish', tokens: { input: 7, output: 1, cache: { read: 100, write: 50 } } },
+    ] }] }
+    return { stdout: JSON.stringify(body, null, 2), stderr: '', exitCode: 0, timedOut: false }
+  }
+  const children = await collectChildSessions({ runner, cwd: dir, env: {}, timeoutMs: 1000, parentLines: parent })
+  assert.deepEqual(exported.sort(), ['ses_named', 'ses_wave'])
+  assert.equal(children.exported, 2)
+  const run = normaliseOpencodeRun([...parent, ...children.lines])
+  assert.equal(run.timeline.filter((step) => step.name === 'Bash').length, 2)
+  assert.equal(run.usage.cacheRead, 200)
+})
+
+test('collectChildSessions falls back to a listing without --archived', async () => {
+  const dir = temporary('oc-fixture-')
+  const calls = []
+  const runner = async ({ args }) => {
+    calls.push(args.join(' '))
+    if (args.includes('--archived')) return { stdout: '', stderr: 'unknown option', exitCode: 1, timedOut: false }
+    if (args[1] === 'list') return { stdout: JSON.stringify([{ id: 'ses_child', directory: dir }]), stderr: '', exitCode: 0, timedOut: false }
+    return { stdout: '{}', stderr: '', exitCode: 0, timedOut: false }
+  }
+  const children = await collectChildSessions({ runner, cwd: dir, env: {}, timeoutMs: 1000, parentLines: [] })
+  assert.equal(children.exported, 1)
+  assert.match(calls.join('\n'), /session export ses_child/)
 })

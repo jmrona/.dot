@@ -15,7 +15,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { measureHarness } from '../context-budget.mjs'
 import { findRegressions, findUncomparedCases } from './compare.mjs'
-import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
+import { namedSessionIds, normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
 
 const LAB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_DIR = path.resolve(LAB_DIR, '..')
@@ -141,6 +141,59 @@ function saveRawOutput({ runsDir, name, stdout }) {
   fs.writeFileSync(path.join(runsDir, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.ndjson`), stdout)
 }
 
+function parseJsonDocument(text) {
+  try {
+    return [JSON.parse(text)]
+  } catch {
+    return parseJsonLines(text)
+  }
+}
+
+function realDirectory(dir) {
+  try {
+    return fs.realpathSync(dir)
+  } catch {
+    return dir
+  }
+}
+
+function sessionsInDirectory(documents, dir) {
+  const wanted = realDirectory(dir)
+  const ids = new Set()
+  const visit = (node) => {
+    if (Array.isArray(node)) return node.forEach(visit)
+    if (!node || typeof node !== 'object') return
+    if (typeof node.id === 'string' && node.id.startsWith('ses_') && typeof node.directory === 'string' && realDirectory(node.directory) === wanted) ids.add(node.id)
+    Object.values(node).forEach(visit)
+  }
+  visit(documents)
+  return [...ids]
+}
+
+// Subagents and implement_wave work in child sessions, whose tool calls the
+// parent stream does not carry. Export every session of the fixture directory
+// so the scorers see the implementer's test runs and the usage counts them.
+export async function collectChildSessions({ runner, cwd, env, timeoutMs, parentLines }) {
+  const parentId = normaliseOpencodeRun(parentLines).sessionId
+  const ids = new Set(namedSessionIds(parentLines))
+  for (const args of [['session', 'list', '--format', 'json', '--archived'], ['session', 'list', '--format', 'json']]) {
+    const listed = await runner({ cwd, args, env, timeoutMs })
+    if (listed.exitCode !== 0) continue
+    sessionsInDirectory(parseJsonDocument(listed.stdout), cwd).forEach((id) => ids.add(id))
+    break
+  }
+  ids.delete(parentId)
+  const lines = []
+  let exported = 0
+  for (const id of ids) {
+    const result = await runner({ cwd, args: ['session', 'export', id], env, timeoutMs })
+    if (result.exitCode !== 0) continue
+    exported += 1
+    lines.push(...parseJsonDocument(result.stdout))
+  }
+  return { lines, found: ids.size, exported }
+}
+
 async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner, runsDir }) {
   const [lead] = members
   return withTemporaryDirectory('oc-eval-config-', (configHome) =>
@@ -157,7 +210,14 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
         timeoutMs: (lead.timeoutSeconds ?? timeoutMs / 1000) * 1000,
       })
       saveRawOutput({ runsDir, name: lead.group ?? lead.id, stdout: result.stdout })
-      const run = normaliseOpencodeRun(parseJsonLines(result.stdout))
+      const parentLines = parseJsonLines(result.stdout)
+      const children = result.timedOut
+        ? { lines: [], found: 0, exported: 0 }
+        : await collectChildSessions({ runner, cwd: dir, env: buildOpencodeEnv({ env: process.env, configHome }), timeoutMs: 120000, parentLines })
+      if (children.lines.length) saveRawOutput({ runsDir, name: `${lead.group ?? lead.id}-children`, stdout: children.lines.map((line) => JSON.stringify(line)).join('\n') })
+      const run = normaliseOpencodeRun([...parentLines, ...children.lines])
+      run.usage.childSessions = children.exported
+      run.usage.childSessionsMissing = children.found - children.exported
       if (result.timedOut || !run.started) {
         const reason = result.timedOut ? 'timed out' : `no JSON output (exit ${result.exitCode}): ${result.stderr.slice(0, 300)}`
         return members.map(() => ({ environmentFailure: true, reason, usage: run.usage }))
@@ -195,6 +255,8 @@ function summarise({ scenario, outcomes }) {
       cacheRead: usageField('cacheRead'),
       cacheWrite: usageField('cacheWrite'),
       steps: usageField('steps'),
+      childSessions: usageField('childSessions'),
+      childSessionsMissing: usageField('childSessionsMissing'),
     },
   }
 }
@@ -363,6 +425,7 @@ async function main() {
   fs.writeFileSync(file, `${JSON.stringify(summary, null, 2)}\n`)
   for (const [id, entry] of Object.entries(summary.cases)) {
     log(`${id.padEnd(30)} ${entry.passes}/${entry.runs}  prompt ${promptTokens(entry.medianUsage)}  cache write ${entry.medianUsage.cacheWrite}`)
+    if (entry.medianUsage.childSessionsMissing) log(`  ${entry.medianUsage.childSessionsMissing} child session(s) could not be exported`)
     for (const detail of entry.details) log(`  ${detail}`)
     for (const reason of entry.environmentFailureReasons) log(`  environment failure: ${reason}`)
   }
