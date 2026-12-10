@@ -8,7 +8,7 @@ function read(path) {
   return readFileSync(new URL(path, root), 'utf8')
 }
 
-const skill = () => read('skills/subagent-driven-development/SKILL.md')
+const skill = () => read('skills/subagent-driven-development/SKILL.md') + '\n' + read('skills/subagent-driven-development/manual-pipeline.md')
 const implementer = () => read('skills/subagent-driven-development/implementer-prompt.md')
 const reviewer = () => read('skills/subagent-driven-development/reviewer-prompt.md')
 const pluginReadme = () => read('plugins/implementer/README.md')
@@ -101,8 +101,8 @@ test('gate policy: skill prohibits single-worker environment variables for every
 })
 
 test('gate policy: manual fallback runs the same required proofs serially', () => {
-  const body = skill()
-  const section = body.slice(body.indexOf('## Wave Gate'), body.indexOf('## User Checkpoint'))
+  const body = read('skills/subagent-driven-development/manual-pipeline.md')
+  const section = body.slice(body.indexOf('## Wave Gate'), body.indexOf('## Handling Implementer Status'))
   assert.match(section, /manual fallback[^.]*serial/, 'keep the fallback serial')
   assert.match(section, /same required proofs[^.]*worker settings/, 'retain proof selection and worker settings')
 })

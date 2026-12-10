@@ -17,7 +17,7 @@ function section(text, heading) {
   return next < 0 ? text.slice(start) : text.slice(start, start + heading.length + next)
 }
 
-const development = () => read('skills/subagent-driven-development/SKILL.md')
+const development = () => read('skills/subagent-driven-development/SKILL.md') + '\n' + read('skills/subagent-driven-development/manual-pipeline.md')
 
 test('development skill no longer describes a per-task pipeline', () => {
   assert.doesNotMatch(development(), /per-task pipeline/i, 'the pipeline is per wave')

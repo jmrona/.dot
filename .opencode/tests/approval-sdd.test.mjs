@@ -17,7 +17,7 @@ function section(text, heading) {
   return next < 0 ? text.slice(start) : text.slice(start, start + heading.length + next)
 }
 
-const development = () => read('skills/subagent-driven-development/SKILL.md')
+const development = () => read('skills/subagent-driven-development/SKILL.md') + '\n' + read('skills/subagent-driven-development/manual-pipeline.md')
 const fastPath = () => read('skills/fast-path-implementation/SKILL.md')
 const implementerPrompt = () => read('skills/subagent-driven-development/implementer-prompt.md')
 const commitPreference = () => section(development(), '## Commit Preference')

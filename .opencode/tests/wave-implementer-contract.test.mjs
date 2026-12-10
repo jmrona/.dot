@@ -10,7 +10,7 @@ function read(path) {
 
 const implementer = () => read('skills/subagent-driven-development/implementer-prompt.md')
 const reviewer = () => read('skills/subagent-driven-development/reviewer-prompt.md')
-const skill = () => read('skills/subagent-driven-development/SKILL.md')
+const skill = () => read('skills/subagent-driven-development/SKILL.md') + '\n' + read('skills/subagent-driven-development/manual-pipeline.md')
 
 test('implementer prompt names the BLOCKED_BY_SIBLING status', () => {
   assert.match(implementer(), /BLOCKED_BY_SIBLING/)
