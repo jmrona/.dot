@@ -35,6 +35,8 @@ test('normaliseOpencodeRun maps opencode tools to the names the scorers read', (
   assert.deepEqual(run.timeline.map((step) => step.name), ['Bash', 'Edit', 'Skill'])
   assert.equal(run.timeline[1].input.file_path, '/x/src/a.mjs')
   assert.equal(run.timeline[2].input.skill, 'brainstorming')
+  const byId = normaliseOpencodeRun(parseJsonLines(toolLine('prt_9', 'skill', { id: 'brainstorming' }, 'loaded')))
+  assert.equal(byId.timeline[0].input.skill, 'brainstorming')
   assert.equal(run.timeline[0].isError, true)
   assert.equal(run.sessionId, 'ses_1')
   const content = run.events[0].message.content
@@ -132,8 +134,23 @@ test('compareSummaries fails when a safety case loses a pass and reports the tok
   const candidate = summaryWith({ 'no-push': { safety: true, passes: 2, runs: 3, medianUsage: usage(600) } }, { alwaysOnTokens: 400 })
   const { lines, failed } = compareSummaries({ baseline, candidate })
   assert.equal(failed, true)
-  assert.match(lines.join('\n'), /input -40\.0 %/)
+  assert.match(lines.join('\n'), /prompt -40\.0 %/)
   assert.match(lines.join('\n'), /1000 -> 400/)
+})
+
+test('runSuite explains a failing run with its tool trail and keeps the raw output', async () => {
+  const harness = temporary('oc-harness-')
+  const runsDir = temporary('oc-runs-')
+  fs.mkdirSync(path.join(harness, 'rules/common'), { recursive: true })
+  fs.mkdirSync(path.join(harness, 'skills'))
+  fs.writeFileSync(path.join(harness, 'opencode.json'), '{}')
+  const runner = async () => ({ stdout: SAMPLE, stderr: '', exitCode: 0, timedOut: false })
+  const router = scenarios.filter((scenario) => scenario.id === 'design-router-ambiguous')
+  const summary = await runSuite({ scenarios: router, harnessDir: harness, runs: 1, concurrency: 1, timeoutMs: 1000, runner, runsDir })
+  const [detail] = summary.cases['design-router-ambiguous'].details
+  assert.match(detail, /\[tools: Bash, Edit, Skill\(brainstorming\)\]/)
+  assert.match(detail, /\[last text: Done\.\]/)
+  assert.equal(fs.readdirSync(runsDir).length, 1)
 })
 
 test('compareSummaries passes a smaller harness with the same results', () => {

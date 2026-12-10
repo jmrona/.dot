@@ -66,7 +66,7 @@ function claudeInput(tool, input = {}) {
   const renamed = Object.fromEntries(
     Object.entries(input).map(([key, value]) => [INPUT_RENAMES[key] ?? key, value]),
   )
-  if (tool === 'skill' && renamed.skill === undefined) renamed.skill = input.name
+  if (tool === 'skill' && renamed.skill === undefined) renamed.skill = input.name ?? input.id
   if (tool === 'bash' && renamed.command === undefined) renamed.command = ''
   return renamed
 }

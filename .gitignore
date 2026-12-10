@@ -31,3 +31,5 @@ node_modules/
 .claude/.last-*
 lab/baselines/.partial-*
 .claude/mods/*/tsconfig.json
+lab/baselines/opencode-runs/
+lab/baselines/opencode-probe.ndjson

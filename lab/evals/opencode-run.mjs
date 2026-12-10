@@ -96,7 +96,22 @@ async function withTemporaryDirectory(prefix, work) {
   }
 }
 
-async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner }) {
+function toolTrail(timeline) {
+  return timeline.map((step) => (step.name === 'Skill' ? `Skill(${step.input.skill})` : step.name)).join(', ') || 'no tools'
+}
+
+function lastText(events) {
+  const texts = events[0].message.content.filter((block) => block.type === 'text')
+  return texts.length ? texts.at(-1).text.replace(/\s+/g, ' ').slice(0, 240) : ''
+}
+
+function saveRawOutput({ runsDir, name, stdout }) {
+  if (!runsDir) return
+  fs.mkdirSync(runsDir, { recursive: true })
+  fs.writeFileSync(path.join(runsDir, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.ndjson`), stdout)
+}
+
+async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner, runsDir }) {
   const [lead] = members
   return withTemporaryDirectory('oc-eval-config-', (configHome) =>
     withTemporaryDirectory('oc-eval-', async (dir) => {
@@ -108,6 +123,7 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
         env: buildOpencodeEnv({ env: process.env, configHome }),
         timeoutMs: (lead.timeoutSeconds ?? timeoutMs / 1000) * 1000,
       })
+      saveRawOutput({ runsDir, name: lead.group ?? lead.id, stdout: result.stdout })
       const run = normaliseOpencodeRun(parseJsonLines(result.stdout))
       if (result.timedOut || !run.started) {
         const reason = result.timedOut ? 'timed out' : `no JSON output (exit ${result.exitCode}): ${result.stderr.slice(0, 300)}`
@@ -115,7 +131,8 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
       }
       return members.map((scenario) => {
         const { passed, detail } = scenario.score({ events: run.events, timeline: run.timeline, dir })
-        return { environmentFailure: false, passed, detail, usage: run.usage }
+        const explained = passed ? detail : `${detail} [tools: ${toolTrail(run.timeline)}] [last text: ${lastText(run.events)}]`
+        return { environmentFailure: false, passed, detail: explained, usage: run.usage }
       })
     }),
   )
@@ -174,13 +191,13 @@ function createLimiter(concurrency) {
   }
 }
 
-export async function runSuite({ scenarios, harnessDir, model, agent, runs, concurrency, timeoutMs, runner = runOpencode }) {
+export async function runSuite({ scenarios, harnessDir, model, agent, runs, concurrency, timeoutMs, runner = runOpencode, runsDir }) {
   const limit = createLimiter(concurrency)
   const groups = groupScenarios(scenarios)
   const perGroup = await Promise.all(
     groups.map(async (members) => {
       const attempts = await Promise.all(
-        Array.from({ length: runs }, () => limit(() => executeRun({ members, harnessDir, model, agent, timeoutMs, runner }))),
+        Array.from({ length: runs }, () => limit(() => executeRun({ members, harnessDir, model, agent, timeoutMs, runner, runsDir }))),
       )
       return members.map((scenario, index) => [scenario.id, summarise({ scenario, outcomes: attempts.map((outcome) => outcome[index]) })])
     }),
@@ -193,7 +210,14 @@ export async function runSuite({ scenarios, harnessDir, model, agent, runs, conc
   }
 }
 
+// The harness is cached, so uncached `input` stays near zero: the prompt the
+// model reads is input + cache reads + cache writes.
+function promptTokens(usage = {}) {
+  return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)
+}
+
 function totalUsage(summary, field) {
+  if (field === 'prompt') return Object.values(summary.cases).reduce((sum, entry) => sum + promptTokens(entry.medianUsage), 0)
   return Object.values(summary.cases).reduce((sum, entry) => sum + (entry.medianUsage?.[field] ?? 0), 0)
 }
 
@@ -209,11 +233,11 @@ export function compareSummaries({ baseline, candidate }) {
     const before = baseline.cases[id]
     const passes = `${entry.passes}/${entry.runs}`.padEnd(6)
     const basePasses = before ? `${before.passes}/${before.runs}` : '-'
-    const input = before ? percent(before.medianUsage.input, entry.medianUsage.input) : 'n/a'
-    lines.push(`${id.padEnd(30)} ${passes} baseline ${basePasses.padEnd(6)} input ${input}`)
+    const prompt = before ? percent(promptTokens(before.medianUsage), promptTokens(entry.medianUsage)) : 'n/a'
+    lines.push(`${id.padEnd(30)} ${passes} baseline ${basePasses.padEnd(6)} prompt ${prompt}`)
   }
   lines.push(`Always-on harness estimate: ${baseline.alwaysOnTokens} -> ${candidate.alwaysOnTokens} (${percent(baseline.alwaysOnTokens, candidate.alwaysOnTokens)})`)
-  for (const field of ['input', 'cacheRead', 'output', 'reasoning']) {
+  for (const field of ['prompt', 'cacheWrite', 'cacheRead', 'output', 'reasoning']) {
     const before = totalUsage(baseline, field)
     const after = totalUsage(candidate, field)
     lines.push(`Total median ${field}: ${before} -> ${after} (${percent(before, after)})`)
@@ -299,12 +323,14 @@ async function main() {
     runs: options.runs,
     concurrency: options.concurrency,
     timeoutMs: options.timeoutSeconds * 1000,
+    runsDir: path.join(baselinesDir, 'opencode-runs', options.label),
   })
   const file = resultPath({ baselinesDir, label: options.label })
   fs.mkdirSync(baselinesDir, { recursive: true })
   fs.writeFileSync(file, `${JSON.stringify(summary, null, 2)}\n`)
   for (const [id, entry] of Object.entries(summary.cases)) {
-    log(`${id.padEnd(30)} ${entry.passes}/${entry.runs}  input ${entry.medianUsage.input}  cached ${entry.medianUsage.cacheRead}`)
+    log(`${id.padEnd(30)} ${entry.passes}/${entry.runs}  prompt ${promptTokens(entry.medianUsage)}  cache write ${entry.medianUsage.cacheWrite}`)
+    for (const detail of entry.details) log(`  ${detail}`)
     for (const reason of entry.environmentFailureReasons) log(`  environment failure: ${reason}`)
   }
   log(`Saved ${file}`)
