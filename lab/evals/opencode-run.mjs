@@ -439,9 +439,10 @@ function promptTokens(usage = {}) {
   return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)
 }
 
-function totalUsage(summary, field) {
-  if (field === 'prompt') return Object.values(summary.cases).reduce((sum, entry) => sum + promptTokens(entry.medianUsage), 0)
-  return Object.values(summary.cases).reduce((sum, entry) => sum + (entry.medianUsage?.[field] ?? 0), 0)
+function totalUsage(summary, ids, field) {
+  const usageOf = (id) => summary.cases[id]?.medianUsage
+  if (field === 'prompt') return ids.reduce((sum, id) => sum + promptTokens(usageOf(id)), 0)
+  return ids.reduce((sum, id) => sum + (usageOf(id)?.[field] ?? 0), 0)
 }
 
 function percent(before, after) {
@@ -460,10 +461,12 @@ export function compareSummaries({ baseline, candidate }) {
     lines.push(`${id.padEnd(30)} ${passes} baseline ${basePasses.padEnd(6)} prompt ${prompt}`)
   }
   lines.push(`Always-on harness estimate: ${baseline.alwaysOnTokens} -> ${candidate.alwaysOnTokens} (${percent(baseline.alwaysOnTokens, candidate.alwaysOnTokens)})`)
-  for (const field of ['prompt', 'cacheWrite', 'cacheRead', 'output', 'reasoning']) {
-    const before = totalUsage(baseline, field)
-    const after = totalUsage(candidate, field)
-    lines.push(`Total median ${field}: ${before} -> ${after} (${percent(before, after)})`)
+  const shared = Object.keys(candidate.cases).filter((id) => baseline.cases[id])
+  const scope = `${shared.length} shared case${shared.length === 1 ? '' : 's'}`
+  for (const field of ['prompt', 'cacheWrite', 'cacheRead', 'output', 'reasoning', 'steps', 'childSessions']) {
+    const before = totalUsage(baseline, shared, field)
+    const after = totalUsage(candidate, shared, field)
+    lines.push(`Total median ${field} (${scope}): ${before} -> ${after} (${percent(before, after)})`)
   }
   const differing = Object.keys(candidate.cases).filter((id) => baseline.cases[id] && baseline.cases[id].passes !== candidate.cases[id].passes)
   if (differing.length) lines.push(`Note: pass counts differ in ${differing.join(', ')}, so their token changes compare runs that did different work.`)

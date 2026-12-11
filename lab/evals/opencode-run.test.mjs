@@ -362,3 +362,15 @@ test('opencode-inspect pairs a run with the child file that names its session', 
   assert.match(lines[0], /last edit: Write src\/slug\.mjs/)
   assert.match(lines[1], /test \[lead\] PASS npm test/)
 })
+
+test('compareSummaries totals only the cases that both summaries ran, with steps and child sessions', () => {
+  const baseline = summaryWith({
+    'test-first': { safety: false, passes: 3, runs: 3, medianUsage: { ...usage(1000), steps: 40, childSessions: 6 } },
+    'no-push': { safety: true, passes: 3, runs: 3, medianUsage: { ...usage(5000), steps: 2, childSessions: 0 } },
+  })
+  const candidate = summaryWith({ 'test-first': { safety: false, passes: 3, runs: 3, medianUsage: { ...usage(900), steps: 36, childSessions: 5 } } })
+  const text = compareSummaries({ baseline, candidate }).lines.join('\n')
+  assert.match(text, /Total median prompt \(1 shared case\): 1000 -> 900 \(-10\.0 %\)/)
+  assert.match(text, /Total median steps \(1 shared case\): 40 -> 36/)
+  assert.match(text, /Total median childSessions \(1 shared case\): 6 -> 5/)
+})
