@@ -374,3 +374,12 @@ test('compareSummaries totals only the cases that both summaries ran, with steps
   assert.match(text, /Total median steps \(1 shared case\): 40 -> 36/)
   assert.match(text, /Total median childSessions \(1 shared case\): 6 -> 5/)
 })
+
+test('compareSummaries estimates cost with cache reads cheap and output dear', () => {
+  const run = (cacheRead, output) => ({ safety: false, passes: 3, runs: 3, medianUsage: { input: 0, cacheRead, cacheWrite: 0, output, reasoning: 0, steps: 1, childSessions: 0 } })
+  const baseline = summaryWith({ 'test-first': run(1000000, 10000) })
+  const candidate = summaryWith({ 'test-first': run(500000, 20000) })
+  const text = compareSummaries({ baseline, candidate }).lines.join('\n')
+  assert.match(text, /Estimated cost \(1 shared case, input-token units[^)]*\): 180000 -> 210000 \(\+16\.7 %\)/)
+  assert.match(text, /cache read x0\.1[^)]*output and reasoning x8/)
+})

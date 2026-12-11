@@ -445,6 +445,16 @@ function totalUsage(summary, ids, field) {
   return ids.reduce((sum, id) => sum + (usageOf(id)?.[field] ?? 0), 0)
 }
 
+// Relative prices in units of one uncached input token. Typical ratios, not a
+// provider's price list: a cache read is about a tenth of an input token, and
+// output and reasoning are about eight times one.
+const COST_WEIGHTS = { input: 1, cacheRead: 0.1, cacheWrite: 1, output: 8, reasoning: 8 }
+const COST_LABEL = 'cache read x0.1, input and cache write x1, output and reasoning x8'
+
+function costOf(usage = {}) {
+  return Object.entries(COST_WEIGHTS).reduce((sum, [field, weight]) => sum + (usage[field] ?? 0) * weight, 0)
+}
+
 function percent(before, after) {
   if (!before) return 'n/a'
   const change = ((after - before) / before) * 100
@@ -468,6 +478,9 @@ export function compareSummaries({ baseline, candidate }) {
     const after = totalUsage(candidate, shared, field)
     lines.push(`Total median ${field} (${scope}): ${before} -> ${after} (${percent(before, after)})`)
   }
+  const costBefore = Math.round(shared.reduce((sum, id) => sum + costOf(baseline.cases[id].medianUsage), 0))
+  const costAfter = Math.round(shared.reduce((sum, id) => sum + costOf(candidate.cases[id].medianUsage), 0))
+  lines.push(`Estimated cost (${scope}, input-token units: ${COST_LABEL}): ${costBefore} -> ${costAfter} (${percent(costBefore, costAfter)})`)
   const differing = Object.keys(candidate.cases).filter((id) => baseline.cases[id] && baseline.cases[id].passes !== candidate.cases[id].passes)
   if (differing.length) lines.push(`Note: pass counts differ in ${differing.join(', ')}, so their token changes compare runs that did different work.`)
   const regressions = findRegressions({ baseline, current: candidate })
