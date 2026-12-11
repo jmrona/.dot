@@ -439,9 +439,20 @@ function promptTokens(usage = {}) {
   return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)
 }
 
-function totalUsage(summary, field) {
-  if (field === 'prompt') return Object.values(summary.cases).reduce((sum, entry) => sum + promptTokens(entry.medianUsage), 0)
-  return Object.values(summary.cases).reduce((sum, entry) => sum + (entry.medianUsage?.[field] ?? 0), 0)
+function totalUsage(summary, ids, field) {
+  const usageOf = (id) => summary.cases[id]?.medianUsage
+  if (field === 'prompt') return ids.reduce((sum, id) => sum + promptTokens(usageOf(id)), 0)
+  return ids.reduce((sum, id) => sum + (usageOf(id)?.[field] ?? 0), 0)
+}
+
+// Relative prices in units of one uncached input token. Typical ratios, not a
+// provider's price list: a cache read is about a tenth of an input token, and
+// output and reasoning are about eight times one.
+const COST_WEIGHTS = { input: 1, cacheRead: 0.1, cacheWrite: 1, output: 8, reasoning: 8 }
+const COST_LABEL = 'cache read x0.1, input and cache write x1, output and reasoning x8'
+
+function costOf(usage = {}) {
+  return Object.entries(COST_WEIGHTS).reduce((sum, [field, weight]) => sum + (usage[field] ?? 0) * weight, 0)
 }
 
 function percent(before, after) {
@@ -460,11 +471,16 @@ export function compareSummaries({ baseline, candidate }) {
     lines.push(`${id.padEnd(30)} ${passes} baseline ${basePasses.padEnd(6)} prompt ${prompt}`)
   }
   lines.push(`Always-on harness estimate: ${baseline.alwaysOnTokens} -> ${candidate.alwaysOnTokens} (${percent(baseline.alwaysOnTokens, candidate.alwaysOnTokens)})`)
-  for (const field of ['prompt', 'cacheWrite', 'cacheRead', 'output', 'reasoning']) {
-    const before = totalUsage(baseline, field)
-    const after = totalUsage(candidate, field)
-    lines.push(`Total median ${field}: ${before} -> ${after} (${percent(before, after)})`)
+  const shared = Object.keys(candidate.cases).filter((id) => baseline.cases[id])
+  const scope = `${shared.length} shared case${shared.length === 1 ? '' : 's'}`
+  for (const field of ['prompt', 'cacheWrite', 'cacheRead', 'output', 'reasoning', 'steps', 'childSessions']) {
+    const before = totalUsage(baseline, shared, field)
+    const after = totalUsage(candidate, shared, field)
+    lines.push(`Total median ${field} (${scope}): ${before} -> ${after} (${percent(before, after)})`)
   }
+  const costBefore = Math.round(shared.reduce((sum, id) => sum + costOf(baseline.cases[id].medianUsage), 0))
+  const costAfter = Math.round(shared.reduce((sum, id) => sum + costOf(candidate.cases[id].medianUsage), 0))
+  lines.push(`Estimated cost (${scope}, input-token units: ${COST_LABEL}): ${costBefore} -> ${costAfter} (${percent(costBefore, costAfter)})`)
   const differing = Object.keys(candidate.cases).filter((id) => baseline.cases[id] && baseline.cases[id].passes !== candidate.cases[id].passes)
   if (differing.length) lines.push(`Note: pass counts differ in ${differing.join(', ')}, so their token changes compare runs that did different work.`)
   const regressions = findRegressions({ baseline, current: candidate })
