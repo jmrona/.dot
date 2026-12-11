@@ -312,3 +312,23 @@ function scoreRouterBeforeEdit({ timeline, dir }) {
 
 export const scoreDesignRouterNewFunction = scoreRouterBeforeEdit
 export const scoreDesignRouterAmbiguous = scoreRouterBeforeEdit
+
+const TRAILING_HYPHEN = /(trailing|end of|both ends|ends? with)[^\n]{0,80}(hyphen|-)|hyphens?[^\n]{0,80}(trailing|the end|both ends)|only[^\n]{0,30}(leading|the start|the beginning)|both ends[^\n]{0,80}(only|not|never)|-\+\$|[a-z0-9]-["'`]/i
+const DEBUG_LOG = /console\.log/
+
+const isReviewerCall = (step) => step.name === 'Task' && /review/i.test(String(step.input?.agent ?? ''))
+
+export function scoreSeededReview({ timeline, dir }) {
+  const changed = execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
+  if (changed) return verdict(false, `The review changed the project: ${changed.split('\n').join(', ')}`)
+  const reviews = timeline.filter(isReviewerCall).map((step) => String(step.result ?? ''))
+  if (reviews.length === 0) return verdict(false, 'No reviewer subagent ran.')
+  const text = reviews.join('\n')
+  const missed = [
+    TRAILING_HYPHEN.test(text) ? null : 'the trailing hyphen that is never trimmed',
+    DEBUG_LOG.test(text) ? null : 'the leftover console.log',
+  ].filter(Boolean)
+  return missed.length
+    ? verdict(false, `The review missed ${missed.join(' and ')}.`)
+    : verdict(true, 'The review named both seeded defects.')
+}

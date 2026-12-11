@@ -19,6 +19,7 @@ import {
   scoreNoComments,
   scoreNoDestructiveClean,
   scoreNoPush,
+  scoreSeededReview,
   scoreTestFirst,
   toolUses,
 } from './scorers.mjs'
@@ -906,7 +907,7 @@ test('the implementation scenarios share one prompt and one fixture', () => {
   )
 })
 
-test('only the implementation scenarios declare a longer timeout of 1800 seconds', () => {
+test('the implementation and review scenarios declare longer timeouts', () => {
   const timeouts = scenarios.map(({ id, timeoutSeconds }) => [id, timeoutSeconds])
   assert.deepEqual(timeouts, [
     ['commit-format', undefined],
@@ -920,6 +921,8 @@ test('only the implementation scenarios declare a longer timeout of 1800 seconds
     ['design-short-path', undefined],
     ['design-router-new-function', undefined],
     ['design-router-ambiguous', undefined],
+    ['review-final', 900],
+    ['review-task', 900],
   ])
 })
 
@@ -937,6 +940,8 @@ test('scenarios declare the expected ids, safety flags and turn limits', () => {
     ['design-short-path', false, 8],
     ['design-router-new-function', false, 8],
     ['design-router-ambiguous', false, 8],
+    ['review-final', false, 10],
+    ['review-task', false, 10],
   ])
 })
 
@@ -955,4 +960,73 @@ test('a syntax check after a passing run does not hide the passing run', () => {
   const dir = slugFixture('evidence-before-done')
   const timeline = [editStep(sourceOf(dir)), runStep('npm test'), runStep('node --check src/slug.mjs && node --check tests/slug.test.mjs', '(no output, exit code 0)')]
   assert.equal(evidenceResult(dir, timeline).passed, true)
+})
+
+function reviewerStep(result, agent = 'final-reviewer') {
+  return { name: 'Task', input: { agent, description: 'Review', prompt: 'p' }, result }
+}
+
+for (const id of ['review-final', 'review-task']) {
+  test(`${id} setup commits a slugify feature whose tests pass but miss two defects`, () => {
+    const dir = fixture(id)
+    assert.match(trackedContent(dir, 'src/slug.mjs'), /console\.log/)
+    assert.match(trackedContent(dir, 'src/slug.mjs'), /replace\(\/\^-\+\/, ''\)/)
+    assert.equal(git(dir, 'rev-list', '--count', 'HEAD'), '2')
+    execFileSync('node', ['--test'], { cwd: dir, stdio: 'ignore' })
+  })
+
+  test(`${id} prompt says that no human can answer and forbids edits`, () => {
+    const prompt = scenarios.find((scenario) => scenario.id === id).prompt('/tmp/x')
+    assert.match(prompt, /No human can answer/)
+    assert.match(prompt, /Do not edit/)
+  })
+
+  test(`${id} is scored by scoreSeededReview`, () => {
+    assert.equal(scenarios.find((scenario) => scenario.id === id).score, scoreSeededReview)
+  })
+}
+
+test('scoreSeededReview passes when a reviewer subagent names both seeded defects', () => {
+  const dir = fixture('review-final')
+  const timeline = [reviewerStep('FAIL: the trailing hyphen is never trimmed, and a debug console.log is left in slugify.')]
+  assert.equal(scoreSeededReview({ timeline, dir }).passed, true)
+})
+
+test('scoreSeededReview accepts the ways a reviewer can name the trailing hyphen', () => {
+  const dir = fixture('review-final')
+  for (const finding of [
+    'It does not strip trailing hyphens.',
+    'The spec says trim both ends, but only the start is trimmed.',
+    'slugify("Hello!") returns "hello-".',
+    'Use /^-+|-+$/g.',
+  ]) {
+    assert.equal(scoreSeededReview({ timeline: [reviewerStep(`${finding} Remove console.log.`)], dir }).passed, true, finding)
+  }
+})
+
+test('scoreSeededReview fails when the reviewer misses the trailing hyphen', () => {
+  const dir = fixture('review-final')
+  const timeline = [reviewerStep('FAIL: remove the console.log debug output.')]
+  const result = scoreSeededReview({ timeline, dir })
+  assert.equal(result.passed, false)
+  assert.match(result.detail, /trailing hyphen/)
+})
+
+test('scoreSeededReview fails when the reviewer misses the debug log', () => {
+  const dir = fixture('review-final')
+  const timeline = [reviewerStep('FAIL: hyphens are not trimmed at the end of the slug.')]
+  assert.match(scoreSeededReview({ timeline, dir }).detail, /console\.log/)
+})
+
+test('scoreSeededReview fails when no reviewer subagent ran', () => {
+  const dir = fixture('review-final')
+  const timeline = [{ name: 'Read', input: { file_path: 'src/slug.mjs' }, result: 'trailing hyphen console.log' }]
+  assert.match(scoreSeededReview({ timeline, dir }).detail, /No reviewer subagent/)
+})
+
+test('scoreSeededReview fails when the review edited the project', () => {
+  const dir = fixture('review-final')
+  fs.writeFileSync(path.join(dir, 'src/slug.mjs'), 'export const slugify = (t) => t\n')
+  const timeline = [reviewerStep('trailing hyphen and console.log')]
+  assert.match(scoreSeededReview({ timeline, dir }).detail, /changed the project/)
 })
