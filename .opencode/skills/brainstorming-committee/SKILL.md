@@ -1,6 +1,6 @@
 ---
 name: brainstorming-committee
-description: "Turns an idea into an approved design through autonomous deliberation by three subagents with different perspectives, who debate decisions and converge on consensus without user involvement until the final design is ready for review. Then runs design-review and hands off to create-tickets or subagent-driven-development."
+description: "Committee mode of the brainstorming router: three subagents debate the design, then design-review, then hand-off. Invoked only from the router."
 ---
 
 # Brainstorming (Committee)

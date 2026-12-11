@@ -1,6 +1,6 @@
 ---
 name: requesting-code-review
-description: Dispatches a code-reviewer subagent against a specific git range with the context it needs to assess production readiness. Selects the most specific reviewer type available, routes to the hard reviewer role, and applies severity discipline to the result.
+description: Use to request an independent review of a git range from a code-reviewer subagent on the hard role.
 ---
 
 # Requesting Code Review

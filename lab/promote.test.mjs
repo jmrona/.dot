@@ -187,6 +187,7 @@ test('runPreflight names the integrity command when it exits non-zero', () => {
   spawnSync('git', ['init', '--quiet'], { cwd: repoDir })
   writeFile(path.join(repoDir, 'lab/integrity.mjs'), 'console.error("tampered"); process.exit(1)')
   writeFile(path.join(repoDir, 'lab/surface.mjs'), 'process.exit(0)')
+  writeFile(path.join(repoDir, 'lab/context-budget.mjs'), 'process.exit(0)')
   const problems = runPreflight(repoDir)
   const integrityProblem = problems.find((problem) => problem.includes('node lab/integrity.mjs'))
   assert.match(integrityProblem, /tampered/)
@@ -198,7 +199,19 @@ test('runPreflight reports no problems for a clean repository whose checks pass'
   spawnSync('git', ['init', '--quiet'], { cwd: repoDir })
   writeFile(path.join(repoDir, 'lab/integrity.mjs'), 'process.exit(0)')
   writeFile(path.join(repoDir, 'lab/surface.mjs'), 'process.exit(0)')
+  writeFile(path.join(repoDir, 'lab/context-budget.mjs'), 'process.exit(0)')
   assert.deepEqual(runPreflight(repoDir), [])
+})
+
+test('runPreflight blocks a harness that is over its token budget', () => {
+  const repoDir = makeTempDir()
+  spawnSync('git', ['init', '--quiet'], { cwd: repoDir })
+  writeFile(path.join(repoDir, 'lab/integrity.mjs'), 'process.exit(0)')
+  writeFile(path.join(repoDir, 'lab/surface.mjs'), 'process.exit(0)')
+  writeFile(path.join(repoDir, 'lab/context-budget.mjs'), 'if (process.argv[2] !== "--check" || process.argv[3] !== "lab/context-budget.json") process.exit(3); console.error("over the skill budget of 9000"); process.exit(1)')
+  const problems = runPreflight(repoDir)
+  const budgetProblem = problems.find((problem) => problem.includes('node lab/context-budget.mjs --check lab/context-budget.json'))
+  assert.match(budgetProblem, /over the skill budget of 9000/)
 })
 
 test('formatPreview shows each conflict as path: local -> repo', () => {

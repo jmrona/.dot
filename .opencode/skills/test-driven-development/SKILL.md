@@ -1,6 +1,6 @@
 ---
 name: test-driven-development
-description: Runs the red-green-refactor cycle. Writes a failing test, verifies it fails for the right reason, writes minimal code to pass, then refactors while green. Enforces the iron law that no production code is written without a failing test first. Each piece of work ends with a test prune, in which a read-only auditor finds tests that catch no defect another test misses and the user decides which to remove.
+description: Use when writing or changing production code: red-green-refactor, a failing test before any code, and a test prune at the end.
 ---
 
 # Test-Driven Development

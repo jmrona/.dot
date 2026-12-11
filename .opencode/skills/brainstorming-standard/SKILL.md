@@ -1,6 +1,6 @@
 ---
 name: brainstorming-standard
-description: "Turns an idea into an approved design through interactive dialogue with a user who already knows the codebase. Explores context, asks one question at a time, proposes alternatives, presents the design in sections, runs design-review, and hands off to create-tickets or subagent-driven-development."
+description: "Standard mode of the brainstorming router: interactive design dialogue, one question at a time, then design-review and hand-off. Invoked only from the router."
 ---
 
 # Brainstorming (Standard)

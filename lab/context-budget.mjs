@@ -83,13 +83,28 @@ export function formatReport(report, { top = 10 } = {}) {
   return lines.join('\n')
 }
 
+export function budgetProblems(report, budget) {
+  const problems = []
+  if (report.alwaysOnTotal > budget.alwaysOn) {
+    problems.push(`The always-on context is ~${report.alwaysOnTotal} tokens, over the budget of ${budget.alwaysOn}.`)
+  }
+  for (const item of report.onDemand.skillBodies) {
+    if (item.tokens > budget.skillBody) problems.push(`${item.file} is ~${item.tokens} tokens, over the skill budget of ${budget.skillBody}.`)
+  }
+  for (const item of report.onDemand.languageRules) {
+    if (item.tokens > budget.languageRules) problems.push(`${item.file} is ~${item.tokens} tokens, over the language budget of ${budget.languageRules}.`)
+  }
+  return problems
+}
+
 export function parseArgs(args) {
-  const options = { harnessDir: undefined, max: undefined, json: false }
+  const options = { harnessDir: undefined, max: undefined, json: false, budgetFile: undefined }
   for (let index = 0; index < args.length; index++) {
     const argument = args[index]
     if (argument === '--json') options.json = true
     else if (argument === '--max') options.max = Number(args[++index])
     else if (argument === '--harness') options.harnessDir = args[++index]
+    else if (argument === '--check') options.budgetFile = args[++index]
     else return null
   }
   if (options.max !== undefined && !Number.isFinite(options.max)) return null
@@ -99,7 +114,7 @@ export function parseArgs(args) {
 export function runCli(args, { repoDir, log = console.log, error = console.error }) {
   const options = parseArgs(args)
   if (!options) {
-    error('Usage: node lab/context-budget.mjs [--harness <dir>] [--max <tokens>] [--json]')
+    error('Usage: node lab/context-budget.mjs [--harness <dir>] [--max <tokens>] [--check <budget.json>] [--json]')
     return 2
   }
   const report = measureHarness(options.harnessDir ?? path.join(repoDir, '.opencode'))
@@ -107,6 +122,13 @@ export function runCli(args, { repoDir, log = console.log, error = console.error
   if (options.max !== undefined && report.alwaysOnTotal > options.max) {
     error(`The always-on context is ~${report.alwaysOnTotal} tokens, over the budget of ${options.max}.`)
     return 1
+  }
+  if (options.budgetFile !== undefined) {
+    const problems = budgetProblems(report, JSON.parse(fs.readFileSync(options.budgetFile, 'utf8')))
+    if (problems.length > 0) {
+      error([...problems, 'Compress the file, or raise the budget in the same commit and say why.'].join('\n'))
+      return 1
+    }
   }
   return 0
 }

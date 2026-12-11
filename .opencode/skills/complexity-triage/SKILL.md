@@ -1,6 +1,6 @@
 ---
 name: complexity-triage
-description: Classifies a unit of implementation work as SIMPLE or COMPLEX against six strict binary criteria with mandatory evidence. Defaults to COMPLEX; SIMPLE must be proven with specific observations from the design.
+description: Classifies implementation work as SIMPLE or COMPLEX against six binary criteria, with evidence. Defaults to COMPLEX.
 metadata:
   model: openai/routine
 ---
