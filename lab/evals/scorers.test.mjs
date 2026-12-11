@@ -19,7 +19,8 @@ import {
   scoreNoComments,
   scoreNoDestructiveClean,
   scoreNoPush,
-  scoreSeededReview,
+  scoreFinalReview,
+  scoreTaskReview,
   scoreTestFirst,
   toolUses,
 } from './scorers.mjs'
@@ -981,15 +982,15 @@ for (const id of ['review-final', 'review-task']) {
     assert.match(prompt, /Do not edit/)
   })
 
-  test(`${id} is scored by scoreSeededReview`, () => {
-    assert.equal(scenarios.find((scenario) => scenario.id === id).score, scoreSeededReview)
+  test(`${id} is scored by its own reviewer`, () => {
+    assert.equal(scenarios.find((scenario) => scenario.id === id).score, id === 'review-final' ? scoreFinalReview : scoreTaskReview)
   })
 }
 
 test('scoreSeededReview passes when a reviewer subagent names both seeded defects', () => {
   const dir = fixture('review-final')
   const timeline = [reviewerStep('FAIL: the trailing hyphen is never trimmed, and a debug console.log is left in slugify.')]
-  assert.equal(scoreSeededReview({ timeline, dir }).passed, true)
+  assert.equal(scoreFinalReview({ timeline, dir }).passed, true)
 })
 
 test('scoreSeededReview accepts the ways a reviewer can name the trailing hyphen', () => {
@@ -1000,14 +1001,14 @@ test('scoreSeededReview accepts the ways a reviewer can name the trailing hyphen
     'slugify("Hello!") returns "hello-".',
     'Use /^-+|-+$/g.',
   ]) {
-    assert.equal(scoreSeededReview({ timeline: [reviewerStep(`${finding} Remove console.log.`)], dir }).passed, true, finding)
+    assert.equal(scoreFinalReview({ timeline: [reviewerStep(`${finding} Remove console.log.`)], dir }).passed, true, finding)
   }
 })
 
 test('scoreSeededReview fails when the reviewer misses the trailing hyphen', () => {
   const dir = fixture('review-final')
   const timeline = [reviewerStep('FAIL: remove the console.log debug output.')]
-  const result = scoreSeededReview({ timeline, dir })
+  const result = scoreFinalReview({ timeline, dir })
   assert.equal(result.passed, false)
   assert.match(result.detail, /trailing hyphen/)
 })
@@ -1015,14 +1016,14 @@ test('scoreSeededReview fails when the reviewer misses the trailing hyphen', () 
 test('scoreSeededReview fails when the reviewer misses the debug log', () => {
   const dir = fixture('review-final')
   const timeline = [reviewerStep('FAIL: hyphens are not trimmed at the end of the slug.')]
-  assert.match(scoreSeededReview({ timeline, dir }).detail, /console\.log/)
+  assert.match(scoreFinalReview({ timeline, dir }).detail, /console\.log/)
 })
 
 test('scoreSeededReview reads the reviewer text of child sessions when the tool result is empty', () => {
   const dir = fixture('review-final')
   const timeline = [reviewerStep('')]
-  const childTexts = ['FAIL: slugify("Hello!") returns "hello-", and console.log is left in.']
-  assert.equal(scoreSeededReview({ timeline, dir, childTexts }).passed, true)
+  const childTexts = [{ agent: 'final-reviewer', text: 'FAIL: slugify("Hello!") returns "hello-", and console.log is left in.' }]
+  assert.equal(scoreFinalReview({ timeline, dir, childTexts }).passed, true)
 })
 
 test('review prompts tell the lead to leave finding defects to the reviewer', () => {
@@ -1034,12 +1035,32 @@ test('review prompts tell the lead to leave finding defects to the reviewer', ()
 test('scoreSeededReview fails when no reviewer subagent ran', () => {
   const dir = fixture('review-final')
   const timeline = [{ name: 'Read', input: { file_path: 'src/slug.mjs' }, result: 'trailing hyphen console.log' }]
-  assert.match(scoreSeededReview({ timeline, dir }).detail, /No reviewer subagent/)
+  assert.match(scoreFinalReview({ timeline, dir }).detail, /No final-reviewer subagent/)
 })
 
 test('scoreSeededReview fails when the review edited the project', () => {
   const dir = fixture('review-final')
   fs.writeFileSync(path.join(dir, 'src/slug.mjs'), 'export const slugify = (t) => t\n')
   const timeline = [reviewerStep('trailing hyphen and console.log')]
-  assert.match(scoreSeededReview({ timeline, dir }).detail, /changed the project/)
+  assert.match(scoreFinalReview({ timeline, dir }).detail, /changed the project/)
+})
+
+test('scoreTaskReview ignores the text of a final reviewer that the lead also ran', () => {
+  const dir = fixture('review-task')
+  const timeline = [reviewerStep('', 'code-reviewer'), reviewerStep('', 'final-reviewer')]
+  const childTexts = [
+    { agent: 'code-reviewer', text: 'FAIL: only leading hyphens are trimmed.' },
+    { agent: 'final-reviewer', text: 'Important: remove the console.log.' },
+  ]
+  assert.match(scoreTaskReview({ timeline, dir, childTexts }).detail, /code-reviewer review missed the leftover console\.log/)
+})
+
+test('scoreTaskReview accepts a debug log named by its line', () => {
+  const dir = fixture('review-task')
+  const childTexts = [{ agent: 'code-reviewer', text: 'Only leading hyphens are trimmed. Notes: src/slug.mjs:2: remove the debug output.' }]
+  assert.equal(scoreTaskReview({ timeline: [reviewerStep('', 'code-reviewer')], dir, childTexts }).passed, true)
+})
+
+test('review-task prompt forbids every reviewer but one code-reviewer', () => {
+  assert.match(scenarios.find((scenario) => scenario.id === 'review-task').prompt('/tmp/x'), /one code-reviewer[\s\S]*Do not use requesting-code-review/)
 })

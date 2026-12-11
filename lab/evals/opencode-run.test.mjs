@@ -385,6 +385,6 @@ test('compareSummaries estimates cost with cache reads cheap and output dear', (
 })
 
 test('sessionTexts reads the assistant text of exported child sessions', () => {
-  const child = { info: { id: 'ses_child' }, messages: [{ type: 'assistant', content: [{ type: 'text', text: 'FAIL: trailing hyphen' }] }] }
-  assert.deepEqual(sessionTexts([child]), ['FAIL: trailing hyphen'])
+  const child = { info: { id: 'ses_child' }, messages: [{ type: 'assistant', agent: 'code-reviewer', content: [{ type: 'text', text: 'FAIL: trailing hyphen' }] }] }
+  assert.deepEqual(sessionTexts([child]), [{ agent: 'code-reviewer', text: 'FAIL: trailing hyphen' }])
 })

@@ -161,10 +161,15 @@ function exportedParts(line) {
   return [...walk(line)].flatMap((node) => exportedToolParts(node, typeof sessionID === 'string' ? sessionID : undefined))
 }
 
-// The assistant text of exported child sessions, such as a reviewer's verdict,
-// which the parent's tool result may not carry.
+// The assistant text of exported child sessions, with the agent that wrote
+// it, such as a reviewer's verdict, which the parent's tool result may not carry.
 export function sessionTexts(lines) {
-  return latestById(lines.flatMap((line) => [...walk(line)]).filter(isTextPart)).map((part) => part.text)
+  return lines
+    .flatMap((line) => [...walk(line)])
+    .filter((node) => node.type === 'assistant' && Array.isArray(node.content))
+    .flatMap((node) => node.content
+      .filter((item) => item?.type === 'text' && typeof item.text === 'string' && !item.synthetic)
+      .map((item) => ({ agent: String(node.agent ?? node.mode ?? ''), text: item.text })))
 }
 
 export function normaliseOpencodeRun(lines) {

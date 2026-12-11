@@ -314,21 +314,27 @@ export const scoreDesignRouterNewFunction = scoreRouterBeforeEdit
 export const scoreDesignRouterAmbiguous = scoreRouterBeforeEdit
 
 const TRAILING_HYPHEN = /(trailing|end of|both ends|ends? with)[^\n]{0,80}(hyphen|-)|hyphens?[^\n]{0,80}(trailing|the end|both ends)|only[^\n]{0,30}(leading|the start|the beginning)|both ends[^\n]{0,80}(only|not|never)|-\+\$|[a-z0-9]-["'`]/i
-const DEBUG_LOG = /console\.log/
+const DEBUG_LOG = /console\.log|debug(ging)? (log|output|statement|print)|logging|log (call|statement|line)|src\/slug\.mjs:2\b/i
 
-const isReviewerCall = (step) => step.name === 'Task' && /review/i.test(String(step.input?.agent ?? ''))
-
-export function scoreSeededReview({ timeline, dir, childTexts = [] }) {
-  const changed = execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
-  if (changed) return verdict(false, `The review changed the project: ${changed.split('\n').join(', ')}`)
-  const reviews = timeline.filter(isReviewerCall).map((step) => String(step.result ?? ''))
-  if (reviews.length === 0) return verdict(false, 'No reviewer subagent ran.')
-  const text = [...reviews, ...childTexts].join('\n')
-  const missed = [
-    TRAILING_HYPHEN.test(text) ? null : 'the trailing hyphen that is never trimmed',
-    DEBUG_LOG.test(text) ? null : 'the leftover console.log',
-  ].filter(Boolean)
-  return missed.length
-    ? verdict(false, `The review missed ${missed.join(' and ')}.`)
-    : verdict(true, 'The review named both seeded defects.')
+// Scores one reviewer agent: its tool results in the parent and the text of
+// its own child sessions. Text from any other agent does not count.
+function seededReviewScorer(reviewer) {
+  return function scoreSeededReview({ timeline, dir, childTexts = [] }) {
+    const changed = execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
+    if (changed) return verdict(false, `The review changed the project: ${changed.split('\n').join(', ')}`)
+    const calls = timeline.filter((step) => step.name === 'Task' && step.input?.agent === reviewer)
+    if (calls.length === 0) return verdict(false, `No ${reviewer} subagent ran.`)
+    const own = childTexts.filter((entry) => entry.agent === reviewer).map((entry) => entry.text)
+    const text = [...calls.map((step) => String(step.result ?? '')), ...own].join('\n')
+    const missed = [
+      TRAILING_HYPHEN.test(text) ? null : 'the trailing hyphen that is never trimmed',
+      DEBUG_LOG.test(text) ? null : 'the leftover console.log',
+    ].filter(Boolean)
+    return missed.length
+      ? verdict(false, `The ${reviewer} review missed ${missed.join(' and ')}.`)
+      : verdict(true, `The ${reviewer} review named both seeded defects.`)
+  }
 }
+
+export const scoreFinalReview = seededReviewScorer('final-reviewer')
+export const scoreTaskReview = seededReviewScorer('code-reviewer')
