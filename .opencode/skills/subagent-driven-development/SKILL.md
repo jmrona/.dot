@@ -236,7 +236,9 @@ The procedure:
 5. **Run `verification-before-completion`** against the feature range. The wave gates verified each wave in isolation. This final pass verifies the feature as a whole. Run the project's full test suite, the linter, the build, and any feature-specific verification the design called out. Cite the output.
 6. **Report completion** with: the list of tasks completed, the feature-level review verdict, the verification commands and their outputs, and any deferred Minor issues.
 
-You **MUST NOT** report the feature complete without steps 3 and 5 having been run in this message. The wave gates do not satisfy `../../rules/common/verification.md` for the feature claim. Only a fresh feature-level run does.
+**Single-task exception.** If the feature ran as exactly one task in one wave, no later wave ran, and the feature test prune changed no file, that task's review already saw the whole feature diff: skip steps 3 and 4, and still run steps 1, 2, 5 and 6. Say in the completion report that the task review served as the feature review. Any later wave or applied prune change voids the exception.
+
+You **MUST NOT** report the feature complete without steps 3 and 5 having been run in this message, unless the single-task exception applies, in which case step 5 is still required. The wave gates do not satisfy `../../rules/common/verification.md` for the feature claim. Only a fresh feature-level run does.
 
 The wording of this skill cannot prove the behaviour of a parallel run. The first real parallel run is the true check, and you report its result to the user.
 

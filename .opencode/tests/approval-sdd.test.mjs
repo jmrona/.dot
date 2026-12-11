@@ -179,3 +179,12 @@ test('user checkpoint refers to the session commit preference instead of a user 
   assert.match(checkpoint, /session's commit preference is auto-commit/)
   assert.doesNotMatch(checkpoint, /If the user chose/)
 })
+
+test('a feature of one task whose review saw the whole diff skips the separate final review', () => {
+  const finalReview = section(development(), '## Final Feature-Level Review')
+  assert.match(finalReview, /\*\*Single-task exception\.\*\*[^\n]*exactly one task[^\n]*one wave/)
+  assert.match(finalReview, /Single-task exception[^\n]*no later wave ran[^\n]*prune changed no file/)
+  assert.match(finalReview, /Single-task exception[^\n]*skip steps 3 and 4[^\n]*steps 1, 2, 5 and 6/)
+  assert.match(finalReview, /Single-task exception[^\n]*completion report[^\n]*task review[^\n]*feature review/)
+  assert.match(finalReview, /without steps 3 and 5[^.]*unless the single-task exception applies/)
+})

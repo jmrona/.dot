@@ -20,7 +20,7 @@ Each pairing names a trigger and its skill, and the rule file that is named hold
 - **Before any code edit**: `brainstorming`. If the design input has `Source: work-on-ticket` and a `Mode:` line, the router does not ask again.
 - **Before implementation code for a feature or non-trivial change**: `test-driven-development`. Not for typo fixes or non-code files.
 - **Before any debugging or fix**: `debugging` (`debugging.md`).
-- **Before claiming completion**: `requesting-code-review`, then `verification-before-completion`. In `subagent-driven-development`, that skill runs the final review itself.
+- **Before claiming completion**: `requesting-code-review`, then `verification-before-completion`. In `subagent-driven-development`, that skill runs the final review itself, or relies on the task review for a feature of one task.
 - **Before asserting that something passes or works**: `verification-before-completion`.
 
 ## Explanatory Requests
