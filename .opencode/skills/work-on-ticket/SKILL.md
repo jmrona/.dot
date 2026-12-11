@@ -1,6 +1,6 @@
 ---
 name: work-on-ticket
-description: Picks up a ticket from the project's ticketing system, fetches its parent epic, recovers the embedded design context, presents the scope to the user for confirmation, and hands the confirmed scope to the brainstorming router as the design input. The re-entry point for work planned in a previous session via brainstorming and create-tickets.
+description: Use when the user asks to work on a ticket: fetches it and its epic, recovers the design, confirms scope and hands off to the brainstorming router.
 ---
 
 # Work on Ticket

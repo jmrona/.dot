@@ -1,6 +1,6 @@
 ---
 name: pick-up-jira-work
-description: Use when the user asks what Jira work to pick up next without providing a ticket key. Research-only: searches EMBER Scrum active sprint work first, asks before checking the EMBER backlog, recovers hierarchy and dependency context, summarises the recommendation, and stops without implementation.
+description: Use when the user asks which Jira work to pick up next without a ticket key. Research only: recommends a ticket and stops before implementation.
 ---
 
 # Pick Up Jira Work

@@ -1,6 +1,6 @@
 ---
 name: verification-before-completion
-description: Runs the gate function that produces fresh verification evidence before a completion claim. Identifies the proving command, runs it fresh in the current message, reads the output, and only states the claim with cited evidence.
+description: Use before claiming work is done, fixed or passing: run the proving command fresh and cite its output.
 ---
 
 # Verification Before Completion

@@ -1,6 +1,6 @@
 ---
 name: create-tickets
-description: Turns an approved design into tickets in the project's ticketing system, or into a structured Markdown document when no ticketing system is available. Decomposes the design into right-sized child tickets under a single parent epic whose body carries the full design for future sessions to recover.
+description: Use to turn an approved design into tickets under one parent epic that carries the full design, or into a Markdown plan when there is no ticketing system.
 ---
 
 # Create Tickets

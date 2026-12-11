@@ -1,6 +1,6 @@
 ---
 name: subagent-driven-development
-description: Implements an approved design with hard-planned task decomposition, bounded role-routed implementation, hard independent reviews, and user checkpoints. Delegates uniformly simple work to fast-path-implementation via complexity-triage.
+description: Use to implement an approved design: plans tasks and waves, runs implementers and independent reviews, and checks in with the user.
 ---
 
 # Subagent-Driven Development

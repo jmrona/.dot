@@ -1,6 +1,6 @@
 ---
 name: fast-path-implementation
-description: Implements a batch of uniformly simple changes via a single implementer dispatch and a single combined review. Only invoked when complexity-triage has classified the work as SIMPLE.
+description: Implements work that complexity-triage classified as SIMPLE, with one implementer and one combined review.
 ---
 
 # Fast Path Implementation

@@ -1,6 +1,6 @@
 ---
 name: receiving-code-review
-description: Processes incoming code review feedback by verifying each item against the codebase, clarifying anything unclear, and implementing in severity order. Enforces the forbidden-response rules and the pushback requirement when a suggestion is technically wrong.
+description: Use when code review feedback arrives: verify each item, ask about unclear ones, push back on wrong ones and fix in severity order.
 ---
 
 # Receiving Code Review

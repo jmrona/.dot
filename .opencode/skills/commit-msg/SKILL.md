@@ -1,6 +1,6 @@
 ---
 name: commit-msg
-description: Generate a conventional commit message from a diff or change description. Use when the user asks for a commit message, and before writing any commit message, including commits made during other work. The caller must include the diff or a description of the changes, and the ticket key from the branch name if any, in the tool prompt.
+description: Use before writing any commit message, including commits inside other work. Pass the diff or a change description and the ticket key from the branch, if any.
 metadata:
   model: openai/routine
 ---

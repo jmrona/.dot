@@ -1,6 +1,6 @@
 ---
 name: design-review
-description: "Reviews a consolidated design summary for completeness, consistency, clarity, scope, and YAGNI issues by dispatching a reviewer subagent against the summary text and iterating until the design is approved or escalated."
+description: "Reviews a design summary for completeness, consistency, clarity, scope and YAGNI through a reviewer subagent, iterating until approved or escalated."
 ---
 
 # Design Review

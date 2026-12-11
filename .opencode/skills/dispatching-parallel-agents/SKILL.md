@@ -1,6 +1,6 @@
 ---
 name: dispatching-parallel-agents
-description: Dispatches multiple focused subagents concurrently in a single message when a problem decomposes into independent domains. Each agent gets isolated context and a self-contained task; the orchestrator reconciles their outputs.
+description: Use when a problem splits into independent domains: dispatches one self-contained subagent per domain in a single message and reconciles the results.
 ---
 
 # Dispatching Parallel Agents
