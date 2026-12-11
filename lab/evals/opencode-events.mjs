@@ -161,6 +161,12 @@ function exportedParts(line) {
   return [...walk(line)].flatMap((node) => exportedToolParts(node, typeof sessionID === 'string' ? sessionID : undefined))
 }
 
+// The assistant text of exported child sessions, such as a reviewer's verdict,
+// which the parent's tool result may not carry.
+export function sessionTexts(lines) {
+  return latestById(lines.flatMap((line) => [...walk(line)]).filter(isTextPart)).map((part) => part.text)
+}
+
 export function normaliseOpencodeRun(lines) {
   const nodes = [...lines.flatMap((line) => [...walk(line)]), ...lines.flatMap(exportedParts)]
   const steps = latestById(nodes.filter(isToolPart))

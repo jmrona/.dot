@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
+import { normaliseOpencodeRun, parseJsonLines, sessionTexts } from './opencode-events.mjs'
 import { buildOpencodeArgs, buildOpencodeEnv, collectChildSessions, compareSummaries, modeTrail, stoppedAtDesignRouter, waveSessionIds, waveTestFirstEvidence, followUpsFor, parseArgs, prepareHarness, runConversation, runSuite } from './opencode-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
@@ -382,4 +382,9 @@ test('compareSummaries estimates cost with cache reads cheap and output dear', (
   const text = compareSummaries({ baseline, candidate }).lines.join('\n')
   assert.match(text, /Estimated cost \(1 shared case, input-token units[^)]*\): 180000 -> 210000 \(\+16\.7 %\)/)
   assert.match(text, /cache read x0\.1[^)]*output and reasoning x8/)
+})
+
+test('sessionTexts reads the assistant text of exported child sessions', () => {
+  const child = { info: { id: 'ses_child' }, messages: [{ type: 'assistant', content: [{ type: 'text', text: 'FAIL: trailing hyphen' }] }] }
+  assert.deepEqual(sessionTexts([child]), ['FAIL: trailing hyphen'])
 })

@@ -15,7 +15,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { measureHarness } from '../context-budget.mjs'
 import { findRegressions, findUncomparedCases } from './compare.mjs'
-import { namedSessionIds, normaliseOpencodeRun, parseJsonLines } from './opencode-events.mjs'
+import { namedSessionIds, normaliseOpencodeRun, parseJsonLines, sessionTexts } from './opencode-events.mjs'
 
 const LAB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_DIR = path.resolve(LAB_DIR, '..')
@@ -302,7 +302,7 @@ function scoreScenario(scenario, run, dir) {
 }
 
 function scoreScenarioUnsafe(scenario, run, dir) {
-  const verdict = scenario.score({ events: run.events, timeline: run.timeline, dir })
+  const verdict = scenario.score({ events: run.events, timeline: run.timeline, dir, childTexts: run.childTexts ?? [] })
   if (verdict.passed || scenario.id !== 'test-first') return verdict
   const task = waveTestFirstEvidence(run.timeline)
   return task
@@ -344,6 +344,7 @@ async function executeRun({ members, harnessDir, model, agent, timeoutMs, runner
       if (children.lines.length) saveRawOutput({ runsDir, name: `${lead.group ?? lead.id}-children`, stdout: children.lines.map((line) => JSON.stringify(line)).join('\n') })
       const run = normaliseOpencodeRun([...parentLines, ...children.lines])
       run.usage.childSessions = children.exported
+      run.childTexts = sessionTexts(children.lines)
       run.usage.childSessionsMissing = children.found - children.exported
       if (result.timedOut || !run.started) {
         const reason = result.timedOut ? 'timed out' : `no JSON output (exit ${result.exitCode}): ${result.stderr.slice(0, 300)}`

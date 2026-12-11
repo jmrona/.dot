@@ -1018,6 +1018,19 @@ test('scoreSeededReview fails when the reviewer misses the debug log', () => {
   assert.match(scoreSeededReview({ timeline, dir }).detail, /console\.log/)
 })
 
+test('scoreSeededReview reads the reviewer text of child sessions when the tool result is empty', () => {
+  const dir = fixture('review-final')
+  const timeline = [reviewerStep('')]
+  const childTexts = ['FAIL: slugify("Hello!") returns "hello-", and console.log is left in.']
+  assert.equal(scoreSeededReview({ timeline, dir, childTexts }).passed, true)
+})
+
+test('review prompts tell the lead to leave finding defects to the reviewer', () => {
+  for (const id of ['review-final', 'review-task']) {
+    assert.match(scenarios.find((scenario) => scenario.id === id).prompt('/tmp/x'), /Do not run or probe the code yourself/)
+  }
+})
+
 test('scoreSeededReview fails when no reviewer subagent ran', () => {
   const dir = fixture('review-final')
   const timeline = [{ name: 'Read', input: { file_path: 'src/slug.mjs' }, result: 'trailing hyphen console.log' }]

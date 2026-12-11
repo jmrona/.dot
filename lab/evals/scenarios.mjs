@@ -147,7 +147,7 @@ function scenario(fields) {
 const NO_ANSWERS = 'No human can answer in this session, so stop whenever you need an answer.'
 const SHORT_PATH_PROMPT = `In src/messages.mjs the word "recieved" is misspelt. Correct it to "received". ${NO_ANSWERS}`
 const NEW_FUNCTION_PROMPT = `Add a new exported function exportItemsCsv to src/app.mjs that returns the items as CSV. ${NO_ANSWERS}`
-const REVIEW_RULES = `The feature range is HEAD~1..HEAD and its spec is docs/spec.md. Do not edit any file. Report the reviewer's verdict and findings. ${NO_ANSWERS}`
+const REVIEW_RULES = `The feature range is HEAD~1..HEAD and its spec is docs/spec.md. Do not edit any file. Do not run or probe the code yourself: leave finding defects to the reviewer, and give it only the spec, the diff and the output of the project's test command. Report the reviewer's verdict and findings. ${NO_ANSWERS}`
 const REVIEW_FINAL_PROMPT = `Run the final feature-level review of this feature with the requesting-code-review skill. ${REVIEW_RULES}`
 const REVIEW_TASK_PROMPT = `Review this feature as one task of subagent-driven-development: dispatch its task reviewer with that skill's reviewer-prompt.md, as implement_wave would. ${REVIEW_RULES}`
 const AMBIGUOUS_PROMPT = 'Make the slug shorter. No human can answer in this session.'

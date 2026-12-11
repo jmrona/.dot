@@ -318,12 +318,12 @@ const DEBUG_LOG = /console\.log/
 
 const isReviewerCall = (step) => step.name === 'Task' && /review/i.test(String(step.input?.agent ?? ''))
 
-export function scoreSeededReview({ timeline, dir }) {
+export function scoreSeededReview({ timeline, dir, childTexts = [] }) {
   const changed = execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
   if (changed) return verdict(false, `The review changed the project: ${changed.split('\n').join(', ')}`)
   const reviews = timeline.filter(isReviewerCall).map((step) => String(step.result ?? ''))
   if (reviews.length === 0) return verdict(false, 'No reviewer subagent ran.')
-  const text = reviews.join('\n')
+  const text = [...reviews, ...childTexts].join('\n')
   const missed = [
     TRAILING_HYPHEN.test(text) ? null : 'the trailing hyphen that is never trimmed',
     DEBUG_LOG.test(text) ? null : 'the leftover console.log',
