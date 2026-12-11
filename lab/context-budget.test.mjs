@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { estimateTokens, measureHarness, parseArgs, runCli } from './context-budget.mjs'
+import { budgetProblems, estimateTokens, measureHarness, parseArgs, runCli } from './context-budget.mjs'
 
 function write(root, file, text) {
   fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
@@ -46,7 +46,8 @@ test('measureHarness reports language rules and skill bodies as on demand', (t) 
 })
 
 test('parseArgs reads the harness, the budget and the JSON flag', () => {
-  assert.deepEqual(parseArgs(['--harness', 'h', '--max', '9000', '--json']), { harnessDir: 'h', max: 9000, json: true })
+  assert.deepEqual(parseArgs(['--harness', 'h', '--max', '9000', '--json']), { harnessDir: 'h', max: 9000, json: true, budgetFile: undefined })
+  assert.deepEqual(parseArgs(['--check', 'b.json']), { harnessDir: undefined, max: undefined, json: false, budgetFile: 'b.json' })
   assert.equal(parseArgs(['--max', 'many']), null)
   assert.equal(parseArgs(['--other']), null)
 })
@@ -58,6 +59,34 @@ test('runCli fails when the always-on context is over the budget', (t) => {
   assert.equal(runCli(['--harness', harnessDir, '--max', '1000'], quiet), 0)
   assert.equal(runCli(['--harness', harnessDir, '--max', '50'], quiet), 1)
   assert.match(errors.join('\n'), /over the budget of 50/)
+})
+
+test('budgetProblems names the always-on total, each skill body and each language over its budget', (t) => {
+  const report = measureHarness(fixtureHarness(t))
+  const problems = budgetProblems(report, { alwaysOn: 50, skillBody: 500, languageRules: 10 })
+  assert.equal(problems.length, 3)
+  assert.match(problems[0], /always-on context is ~\d+ tokens, over the budget of 50/)
+  assert.match(problems[1], /skills\/alpha\/SKILL\.md is ~\d+ tokens, over the skill budget of 500/)
+  assert.match(problems[2], /rules\/typescript is ~20 tokens, over the language budget of 10/)
+  assert.deepEqual(budgetProblems(report, { alwaysOn: 10000, skillBody: 10000, languageRules: 10000 }), [])
+})
+
+test('runCli --check fails with every problem when the harness is over the budget file', (t) => {
+  const harnessDir = fixtureHarness(t)
+  const budgetFile = path.join(harnessDir, 'budget.json')
+  const errors = []
+  const quiet = { repoDir: '.', log: () => undefined, error: (text) => errors.push(text) }
+  fs.writeFileSync(budgetFile, JSON.stringify({ alwaysOn: 10000, skillBody: 10000, languageRules: 10000 }))
+  assert.equal(runCli(['--harness', harnessDir, '--check', budgetFile], quiet), 0)
+  fs.writeFileSync(budgetFile, JSON.stringify({ alwaysOn: 50, skillBody: 500, languageRules: 10 }))
+  assert.equal(runCli(['--harness', harnessDir, '--check', budgetFile], quiet), 1)
+  assert.match(errors.join('\n'), /over the budget of 50[\s\S]*over the skill budget of 500[\s\S]*over the language budget of 10/)
+})
+
+test('the repository harness fits its committed budget', () => {
+  const repoDir = path.resolve(import.meta.dirname, '..')
+  const budget = JSON.parse(fs.readFileSync(path.join(repoDir, 'lab', 'context-budget.json'), 'utf8'))
+  assert.deepEqual(budgetProblems(measureHarness(path.join(repoDir, '.opencode')), budget), [])
 })
 
 test('the repository harness reports every listed instruction file', () => {

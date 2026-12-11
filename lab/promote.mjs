@@ -219,6 +219,7 @@ function restoreAfterFailure({ backupRoot, stamp, backupDir, reason, log }) {
 const PREFLIGHT_COMMANDS = [
   ['lab/integrity.mjs'],
   ['lab/surface.mjs', 'check'],
+  ['lab/context-budget.mjs', '--check', 'lab/context-budget.json'],
 ]
 const OUTPUT_TAIL_LINES = 15
 
