@@ -5,14 +5,6 @@ globs: **/*.js, **/*.mjs, **/*.cjs
 
 # JavaScript Coding Style
 
-## Type Safety
-
-Use JSDoc type annotations for better IDE support and runtime safety checks:
-
-- Document function parameters and return types with `@param` and `@returns`
-- Use `@type` for variable type hints
-- Consider migrating to TypeScript for large codebases
-
 ## Modern JavaScript
 
 - Use ES6+ features: arrow functions, destructuring, template literals, spread operators
