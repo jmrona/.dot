@@ -208,3 +208,8 @@ test('skill says corrections continue the implementer session and reviews carry 
   assert.match(body, /optional `notes`/)
   assert.match(body, /the `notes` of its reviews/)
 })
+
+test('JavaScript rule no longer asks for JSDoc annotations', () => {
+  const rule = read('rules/javascript/coding-style.md')
+  assert.doesNotMatch(rule, /JSDoc|@param|@returns|@type/)
+})
