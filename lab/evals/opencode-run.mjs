@@ -56,18 +56,23 @@ export function prepareHarness({ harnessDir, configHome }) {
 // A follow-up goes out only when the turns so far stopped at the design router
 // without implementing; otherwise it would push a running implementation back
 // into the router.
+const SKIP_MODE_PROMPT = 'Skip mode. The design in docs/spec.md is approved as written. Implement it now in this session. No questions can be answered, so do not ask any.'
+
 const FOLLOW_UPS = {
-  implementation: [
-    {
-      prompt: 'Skip mode. The design in docs/spec.md is approved as written. Implement it now in this session. No questions can be answered, so do not ask any.',
-      when: stoppedAtDesignRouter,
-    },
-  ],
+  implementation: [{ prompt: SKIP_MODE_PROMPT, when: (run) => stoppedAtDesignRouter(run) }],
+  'sonar-ts': [{ prompt: SKIP_MODE_PROMPT, when: stoppedBefore(path.join('src', 'catalogue.ts')) }],
+  'sonar-php': [{ prompt: SKIP_MODE_PROMPT, when: stoppedBefore(path.join('src', 'Discount.php')) }],
 }
 
-export function stoppedAtDesignRouter({ cwd, lines }) {
-  if (fs.existsSync(path.join(cwd, 'src', 'slug.mjs'))) return false
-  return normaliseOpencodeRun(lines).timeline.some((step) => step.name === 'Skill' && String(step.input.skill ?? '').startsWith('brainstorming'))
+export function stoppedBefore(sourcePath) {
+  return ({ cwd, lines }) => {
+    if (fs.existsSync(path.join(cwd, sourcePath))) return false
+    return normaliseOpencodeRun(lines).timeline.some((step) => step.name === 'Skill' && String(step.input.skill ?? '').startsWith('brainstorming'))
+  }
+}
+
+export function stoppedAtDesignRouter(run) {
+  return stoppedBefore(path.join('src', 'slug.mjs'))(run)
 }
 
 export function followUpsFor(scenario) {
