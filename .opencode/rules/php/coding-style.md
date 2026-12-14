@@ -44,6 +44,14 @@ You **MUST** use type declarations on all function signatures (parameters and re
 - `snake_case` for array keys (by convention)
 - Prefix interfaces with no special marker (use `UserRepository` not `UserRepositoryInterface`)
 
+## Functions and Exceptions
+
+- A function has at most three `return` statements. To lower complexity, extract a named helper instead of adding another early return
+- Return or throw an expression directly; do not assign it to a variable first
+- Throw a specific exception (`InvalidArgumentException`, `DomainException` or a project exception), never `Exception`, `RuntimeException` or `ErrorException`
+- Remove unused private fields, private methods and parameters
+- Keep a class at 20 methods or fewer; split it by responsibility
+
 ## Idioms
 
 - Use array spread operator (`...`) for merging arrays (PHP 7.4+)

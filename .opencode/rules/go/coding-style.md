@@ -39,6 +39,9 @@ You **MUST** handle all errors explicitly. Never ignore errors with `_` unless y
 
 - Use `defer` for clean-up operations (close, unlock, etc.)
 - Accept interfaces, return concrete types
+- Name a single-method interface after its method plus `-er`: `Reader`, `Closer`
+- Group consecutive parameters of the same type: `func move(x, y int)`
+- Declare a variable in an `if` short statement only when the body uses it too
 - Prefer composition over inheritance; embed types when appropriate
 - Use goroutines and channels for concurrency; avoid shared mutable state
 - Make the zero value useful when possible

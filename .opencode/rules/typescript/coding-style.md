@@ -17,17 +17,17 @@ You **MUST** use explicit types on all function signatures (parameters and retur
 
 ## Modern TypeScript
 
-- Use ES6+ features: arrow functions, destructuring, template literals, spread operators
-- Use `const` by default; `let` only when reassignment is needed; never use `var`
-- Use optional chaining (`?.`) and nullish coalescing (`??`) for safer property access
-- Use satisfies operator when you want both type checking and inference
-- Prefer utility types (`Partial<T>`, `Pick<T>`, `Omit<T>`) over manual type manipulation
-
-## Strings
-
-- Use template literals (backticks) for interpolation and multi-line strings
-- Prefer single quotes for plain strings (or follow project convention)
-- Use template literal types for string-based types when appropriate
+- Use `const` by default, `let` only for reassignment, never `var`
+- Use optional chaining (`a?.b`) instead of `a && a.b`, and `??` for defaults
+- Use `satisfies` when you want both type checking and inference
+- Use `globalThis` instead of `window`, `self` or `global`
+- Use `replaceAll` instead of `replace` with a global regex
+- Pass a compare function to every `sort` and `toSorted`
+- In a regex, write `\d` and `\w` instead of `[0-9]` and `[A-Za-z0-9_]`, and group alternatives next to an anchor: `^(?:a|b)$`
+- Never nest template literals; build the inner part in a named variable first
+- With an `else` branch, write the condition positively: `if (ready) a() else b()`
+- Throw `TypeError` when a type check fails, and name the `catch` parameter `error`
+- Merge imports from the same module into one statement
 
 ## Imports
 
@@ -47,14 +47,15 @@ You **MUST** use explicit types on all function signatures (parameters and retur
 
 ## Idioms
 
-- Use array methods (`map`, `filter`, `reduce`) over manual loops when appropriate
-- Use object/array destructuring to extract values
 - Use type guards and type predicates for narrowing
 - Prefer discriminated unions over enums for state machines
 - Use `readonly` for immutable data structures
 - Prefer composition over inheritance; use interfaces for contracts
 
 ## React components, hooks, library
+
+Type component props as read-only (`Readonly<Props>`) and declare only the props the component reads. Prefer a native element over an ARIA role (`<button>`, not `<div role="button">`), and give every heading visible text.
+
 Before creating a new React component, hook, or library, check if one already exists in the `shared` folder that performs the same function. If it does, use that one. If it doesn't exist in the `shared` folder but you find a component that does the same thing elsewhere, consider whether it makes sense to move it to the `shared` folder; if so, move it, adjust it to meet the new requirements, and update existing imports to point to the `shared` location. Do not duplicate existing components, hooks, or libraries. Shared hooks must be placed in the `shared/hooks` folder, not in `libs`.
 
 A `.tsx` file **MUST** contain only one component that returns JSX. The only exception is a Skeleton component that belongs to the main component, for example `Card` and `CardSkeleton` in the same file. If you need another component that returns JSX, you **MUST** create it in a new file instead of adding it to the existing one.

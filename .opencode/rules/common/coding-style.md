@@ -10,6 +10,8 @@ Write docblocks only when a documentation generator reads them (check for its co
 
 A function is too long at more than 20 lines of logic, when it mixes abstraction levels, or when no single verb phrase names it. Only a flat, unavoidable structure (one `switch`, a config literal, straight-line integration setup) can exceed that. Use full words, single letters only in narrow scopes, and predicate names for booleans (`isActive`).
 
+Keep each function's cognitive complexity at 15 or below: every nested branch, loop, `catch` and mixed `&&`/`||` chain raises it, so extract a named helper instead of nesting. Never nest ternary operators. Give a function at most seven parameters; group related ones into an object. A string literal used three or more times becomes a named constant.
+
 ## YAGNI
 
 Build only what the task asks for. Add no unrequested options, flags, error handling, refactors, clean-ups, abstractions for one use, compatibility shims or speculative designs. Three similar lines beat a premature abstraction. Report an unrelated issue separately instead of fixing it in this change.
