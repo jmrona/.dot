@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 
 import { extractReferences, type ConversationMessage } from './tool-references.ts'
+import { detectManifestLanguages } from './manifest-languages.ts'
 import { loadLanguageRules, type LanguageRules } from './rule-loader.ts'
 import { matchedLanguages, renderRuleTexts } from './select-rules.ts'
 import { createSessionLanguages, type SessionLanguages } from './session-languages.ts'
@@ -27,6 +28,7 @@ export interface SessionEvent {
 export interface LanguageRulesApi {
   readonly session: {
     hook(name: 'context', handler: (event: ContextEvent) => Promise<void>): Promise<void>
+    get?(input: { sessionID: string }): Promise<{ location?: { directory?: string } }>
   }
   readonly event: {
     subscribe(input: { signal: AbortSignal }): AsyncIterable<SessionEvent>
@@ -39,6 +41,21 @@ async function loadSafely(rulesDirectory: string): Promise<LanguageRules[]> {
   } catch (error) {
     console.warn(`language-rules: could not load rules from ${rulesDirectory}: ${String(error)}`)
     return []
+  }
+}
+
+async function seedFromManifests(
+  api: LanguageRulesApi,
+  sessionLanguages: SessionLanguages,
+  sessionID: string,
+): Promise<void> {
+  if (sessionLanguages.has(sessionID)) return
+  sessionLanguages.add(sessionID, [])
+  try {
+    const directory = (await api.session.get?.({ sessionID }))?.location?.directory
+    if (directory) sessionLanguages.add(sessionID, await detectManifestLanguages(directory))
+  } catch (error) {
+    console.warn(`language-rules: could not read the project manifests: ${String(error)}`)
   }
 }
 
@@ -89,6 +106,7 @@ export function createLanguageRules(rulesDirectory: string): LanguageRulesPlugin
       const rules = await loadSafely(rulesDirectory)
       const sessionLanguages = createSessionLanguages()
       await api.session.hook('context', async (event) => {
+        await seedFromManifests(api, sessionLanguages, event.sessionID)
         injectRememberedRules(rules, sessionLanguages, event)
       })
       void forgetDeletedSessions(api, sessionLanguages)
