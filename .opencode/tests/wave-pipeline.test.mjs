@@ -93,7 +93,7 @@ test('development skill treats a failed tool call without a result as unsafe', (
 test('development skill runs the HEAD check only on a safe result', () => {
   const running = section(development(), '## Running a Wave with implement_wave')
   const stop = running.indexOf('If `safeToContinue` is `false`, stop this delivery.')
-  const head = running.indexOf('If `safeToContinue` is `true`, compare `git rev-parse HEAD` with `baseSha`.')
+  const head = running.indexOf('If `safeToContinue` is `true`, compare `git rev-parse HEAD` with the `baseSha` of the result.')
   assert.ok(stop >= 0 && head > stop, 'the stop rule precedes the HEAD check')
   assert.match(running.slice(head), /If they differ, a subagent committed, so stop and tell the user\./)
 })

@@ -98,6 +98,16 @@ function bareChangedPath(statusLine: string): string {
   return withoutStatus.includes(' -> ') ? withoutStatus.split(' -> ').pop()! : withoutStatus
 }
 
+export interface WorkingBase {
+  readonly baseSha: string
+  readonly dirtyAtBase: readonly string[]
+}
+
+export async function readWorkingBase(directory: string): Promise<WorkingBase> {
+  const [head, status] = await Promise.all([git(directory, HEAD_ARGS), git(directory, STATUS_ARGS)])
+  return { baseSha: head.trim(), dirtyAtBase: changedPathsFrom(status) }
+}
+
 export interface ChecksInput extends ShellLifecycle {
   readonly directory: string
   readonly commands: readonly string[]

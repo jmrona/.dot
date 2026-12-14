@@ -6,10 +6,11 @@ import { applySwitch, type ModeSwitchApi } from '../mode-switch/index.ts'
 import { loadHardLimit } from '../rate-guard/config.ts'
 import { createSlotSemaphore, type SlotSemaphore } from '../rate-guard/semaphore.ts'
 import { createChildSessionRunner, type ChildSessionApi } from './child-session.ts'
-import { runGate, type GateInput, type GateResult } from './gate.ts'
+import { readWorkingBase, runGate, type GateInput, type GateResult, type WorkingBase } from './gate.ts'
 import { assessWaveSafety } from './safety.ts'
 import { clearProgressFiles, createProgressRecorder, keepsProgressFiles, progressFilePath, startWave, type ProgressRecorder } from './progress.ts'
 import { DEFAULT_MAX_WAVE_SIZE, planWave, type WavePlan } from './wave-plan.ts'
+import { needsWorkingBase, withDefaultModels, withPlaceholderBase, withWorkingBase } from './wave-defaults.ts'
 import { runWave, type PromptTemplates, type WaveResult } from './wave-runner.ts'
 
 export const HARD_MODEL = 'openai/hard'
@@ -91,6 +92,7 @@ export interface ImplementWaveDependencies {
   readonly runGate: (input: GateInput) => Promise<GateResult>
   readonly progressDirectory: string
   readonly maxWaveSize?: number
+  readonly readWorkingBase?: (directory: string) => Promise<WorkingBase>
 }
 
 type WaveKind = Extract<WavePlan, { kind: 'wave' }>
@@ -216,16 +218,43 @@ async function executeWave(
     return toOutput({ status: 'aborted', reason: MISSING_DIRECTORY_REASON, rootAgentSwitch })
   }
   const wave = await runPlannedWave(dependencies, plan, context, directory)
-  const result = { ...wave, rootAgentSwitch, ...assessWaveSafety(wave) }
+  const result = { ...wave, baseSha: plan.args.baseSha, rootAgentSwitch, ...assessWaveSafety(wave) }
   return toOutput(result, serialiseWaveResult(result))
+}
+
+const MISSING_BASE_REASON =
+  'implement_wave could not read baseSha and dirtyAtBase from git. Pass both explicitly, from git rev-parse HEAD and git status --porcelain -uall.'
+
+async function resolveWorkingBase(
+  dependencies: ImplementWaveDependencies,
+  input: unknown,
+  context: ImplementWaveContext,
+): Promise<{ readonly input: unknown } | { readonly problem: string }> {
+  if (!needsWorkingBase(input)) return { input }
+  try {
+    const directory = await rootDirectory(dependencies.api, context.sessionID)
+    if (directory === undefined) return { problem: `${MISSING_BASE_REASON} ${MISSING_DIRECTORY_REASON}` }
+    return { input: withWorkingBase(input, await (dependencies.readWorkingBase ?? readWorkingBase)(directory)) }
+  } catch (error) {
+    return { problem: `${MISSING_BASE_REASON} ${errorMessage(error)}` }
+  }
 }
 
 export async function executeImplementWave(
   dependencies: ImplementWaveDependencies,
-  input: unknown,
+  rawInput: unknown,
   context: ImplementWaveContext,
 ): Promise<ImplementWaveOutput> {
-  const plan = planWave(input, dependencies.maxWaveSize ?? DEFAULT_MAX_WAVE_SIZE)
+  const maxWaveSize = dependencies.maxWaveSize ?? DEFAULT_MAX_WAVE_SIZE
+  const withModels = withDefaultModels(rawInput)
+  const preview = planWave(withPlaceholderBase(withModels), maxWaveSize)
+  if (preview.kind === 'invalid') return toOutput({ status: 'invalid-args', problem: preview.problem })
+  if (preview.kind === 'nothing-to-run') {
+    return toOutput({ status: 'nothing-to-run', held: preview.held, remaining: preview.remaining })
+  }
+  const resolved = await resolveWorkingBase(dependencies, withModels, context)
+  if ('problem' in resolved) return toOutput({ status: 'invalid-args', problem: resolved.problem })
+  const plan = planWave(resolved.input, maxWaveSize)
   if (plan.kind === 'invalid') return toOutput({ status: 'invalid-args', problem: plan.problem })
   if (plan.kind === 'nothing-to-run') {
     return toOutput({ status: 'nothing-to-run', held: plan.held, remaining: plan.remaining })
@@ -271,9 +300,9 @@ export function buildImplementWaveSchemas(schema: SchemaModule): { input: unknow
     checks: schema.optional(strings),
   })
   const input = schema.Struct({
-    baseSha: schema.String,
-    dirtyAtBase: strings,
-    models: schema.Record(schema.String, schema.String),
+    baseSha: schema.optional(schema.String),
+    dirtyAtBase: schema.optional(strings),
+    models: schema.optional(schema.Record(schema.String, schema.String)),
     proofCommands: schema.optional(strings),
     proofStages: schema.optional(schema.Array(strings)),
     completed: strings,

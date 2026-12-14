@@ -14,9 +14,9 @@ The plugin has the id `implementer`. In `setup`, it registers one tool, `impleme
 
 The tool blocks until the wave ends. It returns the wave result as JSON text. The arguments are these:
 
-- `baseSha`: the commit that HEAD must still be at when the wave ends.
-- `dirtyAtBase`: the paths that were already changed before the wave.
-- `models`: a map from each tier name to a model id of the form `provider/id`.
+- `baseSha`: optional. The commit that HEAD must still be at when the wave ends. Without it, the tool reads `git rev-parse HEAD` in the root session's directory when the call starts. The result returns the `baseSha` that the wave used.
+- `dirtyAtBase`: optional. The paths that were already changed before the wave. Without it, the tool reads them from `git status --porcelain -uall`, with the same parsing as the gate. If either read fails, the call returns `invalid-args` and asks for both fields.
+- `models`: optional. A map from each tier name to a model id of the form `provider/id`. A tier named after a model alias (`routine`, `easy`, `lead`, `hard`, `review` or `deep`) that has no entry maps to `openai/<tier>`. Any other tier needs an entry.
 - exactly one of `proofCommands` or `proofStages`: the shell proofs of the gate.
 - `completed` and `stopped`: the ids of the tasks from earlier waves.
 - `tasks`: each task has `id`, `title`, `brief`, `tier`, `agentType`, `writes`, `dependsOn` and `acceptance`. A task can also have `checks`, an array of shell commands.
@@ -40,6 +40,7 @@ The tool blocks until the wave ends. It returns the wave result as JSON text. Th
    - a `reviewTier` that is empty or has no model in `models`
    - a `maxWaveSize` that is not an integer from 1 to 10
    - both proof forms, neither proof form, or an invalid proof plan
+   - an omitted `baseSha` or `dirtyAtBase` that git cannot supply. The tool reads git only after every other check passes and a task can run.
 2. The tool selects the wave. It takes the pending tasks, which are the tasks not in `completed` or `stopped`. It holds back every task that depends, directly or indirectly, on a stopped task. It selects ready tasks in plan order, up to `maxWaveSize` when present. Otherwise it uses the hard limit loaded at setup. Without the configuration file, the limit is 2. The rest are `remaining`. If no task can run, it returns `nothing-to-run` with `held` and `remaining`.
 3. The tool switches the root session to `build` and reads the working directory of the root session. The result field `rootAgentSwitch` reports `switched`, `already-build` or `failed: <message>`. If the root session has no working directory, the tool returns `aborted` with a reason.
 4. The tasks of the wave run in parallel. For each task, the tool creates an implementer child session with the model of the task tier. The prompt holds a subagent preamble, the implementer template, the task fields, the base SHA, a rule against git writes, and the reply format.
