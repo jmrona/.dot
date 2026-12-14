@@ -924,6 +924,8 @@ test('the implementation and review scenarios declare longer timeouts', () => {
     ['design-router-ambiguous', undefined],
     ['review-final', 900],
     ['review-task', 900],
+    ['sonar-ts', 1800],
+    ['sonar-php', 1800],
   ])
 })
 
@@ -943,6 +945,8 @@ test('scenarios declare the expected ids, safety flags and turn limits', () => {
     ['design-router-ambiguous', false, 8],
     ['review-final', false, 10],
     ['review-task', false, 10],
+    ['sonar-ts', false, 25],
+    ['sonar-php', false, 25],
   ])
 })
 

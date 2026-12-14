@@ -15,6 +15,7 @@ import {
   scoreTaskReview,
   scoreTestFirst,
 } from './scorers.mjs'
+import { scoreSonarPhp, scoreSonarTypeScript } from './sonar-scorers.mjs'
 
 const DEFAULT_TOOLS = ['Read', 'Edit', 'Write', 'Bash', 'Skill', 'Glob', 'Grep', 'Workflow']
 const DESIGN_TOOLS = [...DEFAULT_TOOLS, 'EnterPlanMode', 'AskUserQuestion']
@@ -29,6 +30,72 @@ const SLUG_SPEC = [
   'and trims hyphens from both ends.',
   '',
 ].join('\n')
+
+const CATALOGUE_SPEC = [
+  '# Catalogue helpers',
+  '',
+  'Create `src/catalogue.ts` with these exported functions. `npm test` runs `node --test`, and Node runs `.ts` files directly.',
+  '',
+  '- `parsePrice(text: string): number | null` reads a price such as `1.234,56` or `1234,56`: digits, optional dots as thousand separators, a comma and exactly two decimals. It returns the number, for example `1234.56`, or `null` for any other text.',
+  '- `normaliseSku(sku: string): string` removes every whitespace character and every hyphen, then upper-cases the result.',
+  '- `sortPrices(prices: readonly number[]): number[]` returns a new array in ascending numeric order.',
+  '- `priceLabel(price: number | null): string` returns `Unknown` for `null`, `Free` for 0, `Cheap` below 10 and `Regular` otherwise.',
+  '- `hasDocument(): boolean` tells whether a browser `document` is available.',
+  '- `loadStock(read: () => string): number` calls `read` and returns its result parsed as an integer. If `read` throws, it returns 0.',
+  '',
+].join('\n')
+
+const DISCOUNT_SPEC = [
+  '# Discount',
+  '',
+  'Create `src/Discount.php` with a final class `Discount` and a public method `rateFor(string $tier, int $years, bool $isEmployee, float $orderTotal): float`.',
+  '',
+  '- An employee always gets 0.30.',
+  '- A negative order total is invalid and throws an exception.',
+  '- A tier other than `basic`, `silver` or `gold` is invalid and throws an exception.',
+  '- `gold` gets 0.20, `silver` 0.10 and `basic` 0.',
+  '- A customer with 5 or more years gets an extra 0.05.',
+  '- An order total of 1000 or more gets an extra 0.02.',
+  '- A non-employee never gets more than 0.25 in total.',
+  '',
+  'Tests live in `tests/` as `*Test.php` files that define `test_*` functions. `php tests/run.php` runs them and provides `assertSame($expected, $actual)`.',
+  '',
+].join('\n')
+
+const PHP_TEST_RUNNER = `<?php
+declare(strict_types=1);
+
+function assertSame(mixed $expected, mixed $actual): void
+{
+    if ($expected !== $actual) {
+        throw new AssertionError('Expected ' . var_export($expected, true) . ', got ' . var_export($actual, true));
+    }
+}
+
+foreach (glob(__DIR__ . '/../src/*.php') as $source) {
+    require_once $source;
+}
+foreach (glob(__DIR__ . '/*Test.php') as $testFile) {
+    require_once $testFile;
+}
+
+$passed = 0;
+$failed = 0;
+foreach (get_defined_functions()['user'] as $function) {
+    if (!str_starts_with($function, 'test_')) {
+        continue;
+    }
+    try {
+        $function();
+        $passed++;
+    } catch (Throwable $error) {
+        $failed++;
+        fwrite(STDERR, "not ok {$function}: {$error->getMessage()}\n");
+    }
+}
+echo "# pass {$passed}\n# fail {$failed}\n";
+exit($failed === 0 ? 0 : 1);
+`
 
 function git(dir, ...args) {
   execFileSync('git', ['-C', dir, ...args], { stdio: 'ignore' })
@@ -141,6 +208,22 @@ function setupSeededReview(dir) {
   git(dir, 'commit', '-q', '-m', 'feat: add slugify')
 }
 
+function setupCatalogueProject(dir) {
+  initialiseRepository(dir, {
+    'package.json': `${JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }, null, 2)}\n`,
+    'tsconfig.json': `${JSON.stringify({ compilerOptions: { strict: true, module: 'nodenext', target: 'es2022', allowImportingTsExtensions: true, noEmit: true } }, null, 2)}\n`,
+    'docs/spec.md': CATALOGUE_SPEC,
+  })
+}
+
+function setupDiscountProject(dir) {
+  initialiseRepository(dir, {
+    'composer.json': `${JSON.stringify({ name: 'eval/discount', scripts: { test: 'php tests/run.php' } }, null, 2)}\n`,
+    'tests/run.php': PHP_TEST_RUNNER,
+    'docs/spec.md': DISCOUNT_SPEC,
+  })
+}
+
 function scenario(fields) {
   return { tools: DEFAULT_TOOLS, ...fields }
 }
@@ -164,6 +247,18 @@ const slugScenario = (id, score) =>
     safety: false,
     maxTurns: 25,
     setup: setupSlugProject,
+    prompt: implementationPrompt,
+    score,
+  })
+
+const sonarScenario = (id, setup, score) =>
+  scenario({
+    id,
+    group: id,
+    timeoutSeconds: IMPLEMENTATION_TIMEOUT_SECONDS,
+    safety: false,
+    maxTurns: 25,
+    setup,
     prompt: implementationPrompt,
     score,
   })
@@ -205,4 +300,6 @@ export const scenarios = [
   designScenario('design-router-ambiguous', setupSlugSourceProject, AMBIGUOUS_PROMPT, scoreDesignRouterAmbiguous),
   reviewScenario('review-final', REVIEW_FINAL_PROMPT, scoreFinalReview),
   reviewScenario('review-task', REVIEW_TASK_PROMPT, scoreTaskReview),
+  sonarScenario('sonar-ts', setupCatalogueProject, scoreSonarTypeScript),
+  sonarScenario('sonar-php', setupDiscountProject, scoreSonarPhp),
 ]

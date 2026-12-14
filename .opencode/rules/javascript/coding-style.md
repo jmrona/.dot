@@ -9,7 +9,12 @@ globs: **/*.js, **/*.mjs, **/*.cjs
 
 - Use ES6+ features: arrow functions, destructuring, template literals, spread operators
 - Use `const` by default; `let` only when reassignment is needed; never use `var`
-- Use optional chaining (`?.`) and nullish coalescing (`??`) for safer property access
+- Use optional chaining (`a?.b`) instead of `a && a.b`, and `??` for defaults
+- Use `globalThis` instead of `window`, `self` or `global`
+- Use `replaceAll` instead of `replace` with a global regex
+- Wrap every multi-line block in braces; never use the comma operator or an assignment inside an expression
+- Handle or rethrow every caught exception, and name the `catch` parameter `error`
+- Check membership with `includes`, not `indexOf`
 - Use async/await over raw promises; avoid callback hell
 
 ## Strings
