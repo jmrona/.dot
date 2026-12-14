@@ -8,7 +8,7 @@ The plugin acts on every session that opencode passes to its `context` hook. It 
 
 ## What it hooks
 
-- **`context` hook**: records the languages that the session's tool calls name, then appends one system text part for each recorded language.
+- **`context` hook**: on a session's first call, records the languages of the project manifests. On every call, it records the languages that the session's tool calls name, then appends one system text part for each recorded language.
 - **`session.deleted` event**: received through the event stream. It removes the recorded languages of the deleted session. Events of other types, and deletion events without a session ID, change nothing.
 
 ## How it works
@@ -17,7 +17,20 @@ The plugin acts on every session that opencode passes to its `context` hook. It 
 
 When the plugin loads, it reads each language folder once: `go`, `javascript`, `php`, `python`, `rust` and `typescript`. It skips a rule file that is unreadable or has no globs, and it logs a warning that names the file. It merges the globs of the remaining files of a language into one list. A language folder that does not exist is left out without a warning. A change to a rule file takes effect only after the plugin loads again.
 
-### Detecting languages
+### Detecting languages from manifests
+
+On the first call of the hook for a session, the plugin asks opencode for the session's directory with `session.get` and lists the files of that directory and of each folder directly inside it. It skips hidden folders and `node_modules`, `vendor`, `dist`, `build` and `target`, and it reads no file contents. It records one language per manifest:
+
+- `tsconfig.json` or `tsconfig.*.json`: `typescript`. A folder with a tsconfig does not also count its `package.json` as `javascript`.
+- `package.json`: `javascript`.
+- `go.mod`: `go`.
+- `composer.json`: `php`.
+- `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements.txt` or `Pipfile`: `python`.
+- `Cargo.toml`: `rust`.
+
+The reason is the prompt cache. The rules sit in the system prompt, and adding a language halfway through a session changes that prompt, so the provider re-reads the whole conversation without its cache. Rules recorded on the first call keep the system prompt identical for the rest of the session. If the lookup fails, the plugin logs a warning and relies on tool calls alone.
+
+### Detecting languages from tool calls
 
 On each call of the hook, the plugin reads the tool calls of the assistant messages. It collects these values from each tool call as references:
 
@@ -62,7 +75,7 @@ globs: **/*.ts, **/*.tsx, **/*.d.ts
 
 ## State
 
-The plugin keeps one map in memory. The map links each session ID to the set of recorded language names. It starts empty when the plugin loads. It removes a session's entry when a `session.deleted` event names that session. The loaded rule texts also stay in memory. Nothing is written to disk.
+The plugin keeps one map in memory. The map links each session ID to the set of recorded language names. A session with an entry, even an empty one, has had its manifests read. It starts empty when the plugin loads. It removes a session's entry when a `session.deleted` event names that session. The loaded rule texts also stay in memory. Nothing is written to disk.
 
 ## Installation
 
@@ -84,9 +97,11 @@ The `.opencode/package.json` file declares `@opencode-ai/plugin`. The plugin imp
 ## Known limits
 
 - The plugin reads only the six language folders. It never reads the `common` rules.
-- The plugin reads only the fields listed under "Detecting languages". A file named inside a `bash` command does not trigger a language.
+- The plugin reads only the fields listed under "Detecting languages from tool calls". A file named inside a `bash` command does not trigger a language.
 - The plugin reads each `pattern` value as a file reference. A search term that looks like a file path or a glob can trigger a language.
 - A recorded language stays recorded until the session is deleted. Nothing removes it earlier.
+- A manifest records its language even if the session never touches a file of it, so such a session carries rules it does not use.
+- A language found only through a tool call, with no manifest, still enters the system prompt mid-session and costs one cache miss.
 - Rule files load once, at setup. A rule change needs the plugin to load again.
 - Each call of the hook appends the full rule text of each recorded language. This makes each call larger.
 - The plugin takes the first `---` line of a file as the opening delimiter. A horizontal rule above the frontmatter makes the plugin read the wrong block. That block then has no `globs:` line, so the plugin skips the rule file and logs a warning.

@@ -61,6 +61,7 @@ async function settle(): Promise<void> {
 async function registerPlugin(
   root: string,
   events: AsyncIterable<SessionEvent> = createControlledStream().events,
+  get?: LanguageRulesApi['session']['get'],
 ): Promise<(event: ContextEvent) => Promise<void>> {
   let handler: ((event: ContextEvent) => Promise<void>) | undefined
   const api: LanguageRulesApi = {
@@ -69,6 +70,7 @@ async function registerPlugin(
         assert.equal(name, 'context')
         handler = registered
       },
+      get,
     },
     event: { subscribe: () => events },
   }
@@ -261,4 +263,71 @@ test('handles a deletion that follows an event without data', async (t) => {
   await handler(afterDeletion)
 
   assert.deepEqual(systemTexts(afterDeletion), [])
+})
+
+async function createProject(t: TestContext, files: string[]): Promise<string> {
+  const project = await mkdtemp(join(tmpdir(), 'language-rules-project-'))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  for (const file of files) {
+    await mkdir(join(project, file, '..'), { recursive: true })
+    await writeFile(join(project, file), '')
+  }
+  return project
+}
+
+function emptyEvent(sessionID = 's1'): ContextEvent {
+  return { sessionID, system: [], messages: [] }
+}
+
+test('injects the rules of the project manifests on the first call, before any tool call', async (t) => {
+  const project = await createProject(t, ['go.mod', 'api/tsconfig.json'])
+  const handler = await registerPlugin(await createRulesDirectory(t), undefined, async () => ({
+    location: { directory: project },
+  }))
+  const event = emptyEvent()
+
+  await handler(event)
+
+  assert.equal(systemTexts(event).length, 2)
+  assert.match(systemTexts(event)[0] ?? '', /GO RULES/)
+  assert.match(systemTexts(event)[1] ?? '', /TS RULES/)
+})
+
+test('reads the manifests once per session', async (t) => {
+  const project = await createProject(t, ['go.mod'])
+  let lookups = 0
+  const handler = await registerPlugin(await createRulesDirectory(t), undefined, async () => {
+    lookups += 1
+    return { location: { directory: project } }
+  })
+
+  await handler(emptyEvent())
+  await handler(emptyEvent())
+
+  assert.equal(lookups, 1)
+})
+
+test('keeps the system text identical between calls once the manifests seeded it', async (t) => {
+  const project = await createProject(t, ['go.mod'])
+  const handler = await registerPlugin(await createRulesDirectory(t), undefined, async () => ({
+    location: { directory: project },
+  }))
+  const first = emptyEvent()
+  const second = eventWithCalls({ name: 'read', input: { path: '/repo/main.go' } })
+
+  await handler(first)
+  await handler(second)
+
+  assert.deepEqual(systemTexts(second), systemTexts(first))
+})
+
+test('still injects the rules of touched files when the session lookup fails', async (t) => {
+  const handler = await registerPlugin(await createRulesDirectory(t), undefined, async () => {
+    throw new Error('lookup failed')
+  })
+  const event = eventWithCalls({ name: 'read', input: { path: '/repo/main.go' } })
+
+  await handler(event)
+
+  assert.match(systemTexts(event)[0] ?? '', /GO RULES/)
 })

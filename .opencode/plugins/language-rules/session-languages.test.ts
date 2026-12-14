@@ -42,3 +42,12 @@ test('forgets the languages of a deleted session', () => {
 
   assert.equal(registry.get('s1').size, 0)
 })
+
+test('reports whether a session has been seen, even with no language', () => {
+  const registry = createSessionLanguages()
+
+  registry.add('s1', [])
+
+  assert.equal(registry.has('s1'), true)
+  assert.equal(registry.has('s2'), false)
+})
