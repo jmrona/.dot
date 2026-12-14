@@ -140,9 +140,8 @@ If the available tool does not support `maxWaveSize`, omit it and use its existi
 
 For any pillar, never prepend `VITEST_MAX_WORKERS=1` or an equivalent to a command or set an equivalent limit in its environment. Never add single-worker command-line flags to proofs for any pillar. Never add single-worker environment variables to proofs for any pillar. Always respect explicit project, user and CI worker settings and do not change the runner environment.
 
-- `baseSha`: the output of `git rev-parse HEAD`.
-- `dirtyAtBase`: the bare paths from `git status --porcelain -uall`, without the status prefix.
-- `models`: each tier name that a task uses, mapped to an opencode model id of the form `provider/id`, for example `openai/routine`, `openai/easy` and `openai/hard`.
+- `baseSha` and `dirtyAtBase`: omit both. The tool reads them from `git rev-parse HEAD` and `git status --porcelain -uall` when the call starts, and returns the `baseSha` it used. Pass them only when that read fails, in which case the tool returns `invalid-args` and says so.
+- `models`: omit it when every task `tier` is a model alias (`routine`, `easy`, `lead`, `hard`, `review` or `deep`): the tool maps each to `openai/<tier>`. Map any other tier name to an opencode model id of the form `provider/id`. Do not run commands to discover models.
 - `proofCommands` or `proofStages`: the selected shell proofs of the wave gate.
 - `completed` and `stopped`: the task ids from earlier waves.
 - `tasks`: the decomposition. Each task needs `id`, `title`, `brief`, `writes`, `dependsOn`, `acceptance`, `tier` and `agentType`. The `agentType` is an opencode agent name. The `brief` holds the full task text and its context.
@@ -173,7 +172,7 @@ If `safeToContinue` is `false`, stop this delivery. Show the user `userAction` a
 
 If the tool call fails and returns no result, treat it as `safeToContinue: false`. Ask the user to confirm that no child session or command of that call is still running before you continue.
 
-If `safeToContinue` is `true`, compare `git rev-parse HEAD` with `baseSha`. If they differ, a subagent committed, so stop and tell the user.
+If `safeToContinue` is `true`, compare `git rev-parse HEAD` with the `baseSha` of the result. If they differ, a subagent committed, so stop and tell the user.
 
 Act on the result as follows:
 
@@ -259,9 +258,9 @@ Wave 1: Task 1 (install-hook command) and Task 2 (verify/repair modes)
   writes are disjoint, neither consumes the other, both stack-specialist / openai/easy
 Wave 2: Task 3 (register both commands in the CLI entry point), integration wave of one
 
-[Wave 1: git rev-parse HEAD and git status as baseSha and dirtyAtBase, then one implement_wave call with both tasks]
+[Wave 1: one implement_wave call with both tasks, without baseSha, dirtyAtBase or models]
 Tool result: completed, both tasks verified, task 2 after one correction round, gate.passed true
-[Compare git rev-parse HEAD with baseSha: equal]
+[Compare git rev-parse HEAD with the result's baseSha: equal]
 gate.commands: just cli check exit 0, just cli test exit 0 (78 passed)
 
 [Checkpoint: both summaries, verdicts, TDD evidence, diffs, gate.commands with exit codes and output tails]

@@ -1625,3 +1625,45 @@ test('executeImplementWave caps the wave at the configured maximum size', async 
   assert.deepEqual(result.wave, ['T1'])
   assert.deepEqual(result.remaining, ['T2'])
 })
+
+test('executeImplementWave reads baseSha and dirtyAtBase from git when they are omitted', async (t) => {
+  const { directory, baseSha } = gitFixture((cleanup) => t.after(cleanup))
+  writeFileSync(join(directory, 'notes.txt'), 'dirty before the wave\n')
+  const input = validInput()
+  delete input.baseSha
+  delete input.dirtyAtBase
+
+  const { result, gateInputs } = await runWaveToResult({ directory, replies: [DONE_REPLY, PASS_REPLY] }, 'build', input)
+
+  assert.equal(result.baseSha, baseSha)
+  assert.equal(gateInputs[0]?.baseSha, baseSha)
+})
+
+test('executeImplementWave defaults the model of an alias tier', async () => {
+  const input = validInput({ models: undefined, tasks: [{ ...(validInput().tasks as object[])[0], tier: 'easy' }] })
+
+  const { result } = await runWaveToResult({ replies: [DONE_REPLY, PASS_REPLY] }, 'build', input)
+
+  assert.notEqual(result.status, 'invalid-args')
+})
+
+test('executeImplementWave still rejects a tier that is not an alias and has no model', async () => {
+  const { result, calls } = await runWaveToResult({}, 'build', validInput({ models: undefined }))
+
+  assert.equal(result.status, 'invalid-args')
+  assert.match(result.problem, /has no model in args.models/)
+  assert.deepEqual(calls, [])
+})
+
+test('executeImplementWave asks for an explicit base when git cannot be read', async () => {
+  const fixture = createDependencies()
+  const dependencies = { ...fixture.dependencies, readWorkingBase: async () => { throw new Error('not a git repository') } }
+  const input = validInput()
+  delete input.baseSha
+
+  const result = JSON.parse((await executeImplementWave(dependencies, input, rootContext())).output)
+
+  assert.equal(result.status, 'invalid-args')
+  assert.match(result.problem, /Pass both explicitly[\s\S]*not a git repository/)
+  assert.equal(fixture.calls.some((call) => call.method === 'session.switchAgent'), false)
+})
