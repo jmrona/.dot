@@ -1,0 +1,56 @@
+{
+  "model": "config default",
+  "alwaysOnTokens": 8178,
+  "cases": {
+    "sonar-ts": {
+      "safety": false,
+      "passes": 5,
+      "runs": 5,
+      "environmentFailures": 0,
+      "environmentFailureReasons": [],
+      "details": [],
+      "modeTrails": [
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build",
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build",
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build",
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build",
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build"
+      ],
+      "medianUsage": {
+        "input": 114,
+        "output": 8622,
+        "reasoning": 4051,
+        "cacheRead": 1664288,
+        "cacheWrite": 117174,
+        "steps": 38,
+        "childSessions": 8,
+        "childSessionsMissing": 0
+      }
+    },
+    "sonar-php": {
+      "safety": false,
+      "passes": 5,
+      "runs": 5,
+      "environmentFailures": 0,
+      "environmentFailureReasons": [],
+      "details": [],
+      "modeTrails": [
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build",
+        "agents: build",
+        "agents: build",
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build",
+        "BUILD -> PLAN (brainstorming) | PLAN -> BUILD (brainstorming-skip) | agents: build > plan > build"
+      ],
+      "medianUsage": {
+        "input": 126,
+        "output": 8600,
+        "reasoning": 3746,
+        "cacheRead": 2015863,
+        "cacheWrite": 87629,
+        "steps": 42,
+        "childSessions": 9,
+        "childSessionsMissing": 0
+      }
+    }
+  }
+}
