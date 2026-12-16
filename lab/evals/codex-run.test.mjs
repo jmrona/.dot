@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { addCodexUsage, emptyUsage, normaliseCodexRun, parseJsonLines, rolloutUsage, threadIdOf } from './codex-events.mjs'
-import { apiKeyFrom, buildCodexArgs, buildCodexEnv, CODEX_SCENARIOS, followUpsFor, parseArgs, resultPath, runConversation } from './codex-run.mjs'
+import { buildCodexArgs, buildCodexEnv, CODEX_SCENARIOS, followUpsFor, keepRefreshedAuth, parseArgs, prepareCodexHome, resolveAuth, resultPath, runConversation } from './codex-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
 const jsonl = (...lines) => lines.map((line) => JSON.stringify(line)).join('\n')
@@ -82,13 +82,63 @@ test('buildCodexArgs starts a session, then resumes it', () => {
   assert.deepEqual(resumed.slice(-2), ['thread-1', 'again'])
 })
 
-test('the API key comes from the environment, never from the ChatGPT login', () => {
-  assert.throws(() => apiKeyFrom({}), /CODEX_API_KEY/)
-  assert.equal(apiKeyFrom({ OPENAI_API_KEY: 'k' }), 'k')
-  const env = buildCodexEnv({ env: { CODEX_API_KEY: 'k', PATH: '/bin' }, codexHome: '/h' })
-  assert.equal(env.CODEX_HOME, '/h')
-  assert.equal(env.CODEX_API_KEY, 'k')
-  assert.equal(env.PATH, '/bin')
+const HARNESS_DIR = new URL('../../.codex/', import.meta.url).pathname
+
+function temporaryDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+function writeAuth(dir, lastRefresh, token = 'old') {
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { refresh_token: token }, last_refresh: lastRefresh }))
+}
+
+test('an API key wins, then the eval ChatGPT login, and nothing else is used', () => {
+  const authDir = temporaryDir('codex-auth-')
+  assert.throws(() => resolveAuth({ env: {}, authDir }), /codex-run\.mjs login/)
+  assert.throws(() => resolveAuth({ env: { CODEX_API_KEY: '' }, authDir }), /CODEX_API_KEY/)
+  assert.deepEqual(resolveAuth({ env: { OPENAI_API_KEY: 'k' }, authDir }), { mode: 'apikey', key: 'k' })
+  writeAuth(authDir, '2026-12-01T00:00:00Z')
+  assert.deepEqual(resolveAuth({ env: {}, authDir }), { mode: 'chatgpt', authDir })
+  assert.equal(resolveAuth({ env: { CODEX_API_KEY: 'k' }, authDir }).mode, 'apikey')
+})
+
+test('the run environment carries the key only in API key mode', () => {
+  const withKey = buildCodexEnv({ env: { OPENAI_API_KEY: 'k', PATH: '/bin' }, codexHome: '/h', auth: { mode: 'apikey', key: 'k' } })
+  assert.equal(withKey.CODEX_HOME, '/h')
+  assert.equal(withKey.CODEX_API_KEY, 'k')
+  assert.equal(withKey.PATH, '/bin')
+  const withLogin = buildCodexEnv({ env: { OPENAI_API_KEY: 'stale', PATH: '/bin' }, codexHome: '/h', auth: { mode: 'chatgpt', authDir: '/a' } })
+  assert.equal(withLogin.CODEX_API_KEY, undefined)
+  assert.equal(withLogin.OPENAI_API_KEY, undefined)
+})
+
+test('a ChatGPT home gets a copy of the eval login stored in a file', () => {
+  const authDir = temporaryDir('codex-auth-')
+  const homesDir = temporaryDir('codex-homes-')
+  writeAuth(authDir, '2026-12-01T00:00:00Z')
+  const codexHome = prepareCodexHome({ harnessDir: HARNESS_DIR, auth: { mode: 'chatgpt', authDir }, homesDir })
+  const config = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8')
+  assert.match(config, /^cli_auth_credentials_store = "file"\n/)
+  assert.match(config, /review_model = "gpt-6\.3-astra"/)
+  assert.equal(fs.readFileSync(path.join(codexHome, 'auth.json'), 'utf8'), fs.readFileSync(path.join(authDir, 'auth.json'), 'utf8'))
+  assert.equal(fs.statSync(path.join(codexHome, 'auth.json')).mode & 0o777, 0o600)
+  const keyHome = prepareCodexHome({ harnessDir: HARNESS_DIR, auth: { mode: 'apikey', key: 'k' }, homesDir })
+  assert.equal(fs.existsSync(path.join(keyHome, 'auth.json')), false)
+})
+
+test('only tokens that Codex refreshed go back to the eval login', () => {
+  const authDir = temporaryDir('codex-auth-')
+  const codexHome = temporaryDir('codex-home-')
+  const auth = { mode: 'chatgpt', authDir }
+  writeAuth(authDir, '2026-12-01T00:00:00Z')
+  writeAuth(codexHome, '2026-12-01T00:00:00Z', 'same')
+  assert.equal(keepRefreshedAuth({ codexHome, auth }), false)
+  writeAuth(codexHome, '2026-12-10T00:00:00Z', 'new')
+  assert.equal(keepRefreshedAuth({ codexHome, auth }), true)
+  assert.match(fs.readFileSync(path.join(authDir, 'auth.json'), 'utf8'), /"new"/)
+  assert.deepEqual(fs.readdirSync(authDir), ['auth.json'])
+  assert.equal(keepRefreshedAuth({ codexHome, auth: { mode: 'apikey', key: 'k' } }), false)
 })
 
 test('every default scenario exists and only implementation scenarios get a follow-up', () => {
@@ -130,7 +180,8 @@ test('runConversation stops when the first turn starts no thread', async () => {
 })
 
 test('parseArgs validates the command and its options', () => {
-  assert.throws(() => parseArgs(['nope']), /probe, capture or compare/)
+  assert.throws(() => parseArgs(['nope']), /login, probe, capture or compare/)
+  assert.equal(parseArgs(['login']).command, 'login')
   assert.throws(() => parseArgs(['capture']), /--label/)
   assert.throws(() => parseArgs(['capture', '--label']), /needs a value/)
   assert.throws(() => parseArgs(['capture', '--bogus', 'x']), /Unknown option/)

@@ -1,5 +1,6 @@
 // Behaviour and token evals for the Codex harness.
 //
+//   node lab/evals/codex-run.mjs login
 //   node lab/evals/codex-run.mjs probe   [--harness DIR]
 //   node lab/evals/codex-run.mjs capture --label NAME [--harness DIR] [--runs 3] [--only a,b]
 //   node lab/evals/codex-run.mjs compare --baseline NAME --candidate NAME
@@ -8,8 +9,8 @@
 // code as `lab/promote.mjs`, then runs `codex exec --json` in a fresh fixture
 // repository from scenarios.mjs. The existing scorers grade the result.
 //
-// Runs authenticate with an API key from CODEX_API_KEY or OPENAI_API_KEY, never
-// with the ChatGPT login in ~/.codex, so a run cannot rotate that login's tokens.
+// Runs never use the login in ~/.codex, so they cannot rotate its tokens. See
+// resolveAuth for the two ways they authenticate.
 // A compare label written as opencode:NAME reads an opencode capture, to compare
 // the two harnesses on the same scenarios.
 import { spawn } from 'node:child_process'
@@ -69,21 +70,72 @@ export function buildCodexArgs({ prompt, model, threadId }) {
   return ['exec', ...SHARED_FLAGS, ...(model ? ['--model', model] : []), prompt]
 }
 
-export function apiKeyFrom(env) {
-  const key = env.CODEX_API_KEY ?? env.OPENAI_API_KEY
-  if (!key) throw new Error('Set CODEX_API_KEY or OPENAI_API_KEY. The evals do not use the ChatGPT login in ~/.codex.')
-  return key
+// Two ways to authenticate, never the login in ~/.codex:
+// - an API key in CODEX_API_KEY or OPENAI_API_KEY;
+// - a ChatGPT login kept only for the evals in lab/baselines/codex-auth/,
+//   created once with `codex-run.mjs login`. Each run starts from a copy of its
+//   auth.json, and a copy that Codex refreshed goes back, as OpenAI's guide to
+//   ChatGPT auth in CI/CD describes. That guide forbids concurrent use of one
+//   auth.json, so this mode runs one session at a time.
+export const AUTH_DIR = path.join(BASELINES_DIR, 'codex-auth')
+const FILE_STORE = 'cli_auth_credentials_store = "file"\n'
+
+export function resolveAuth({ env, authDir = AUTH_DIR }) {
+  const key = env.CODEX_API_KEY || env.OPENAI_API_KEY
+  if (key) return { mode: 'apikey', key }
+  if (fs.existsSync(path.join(authDir, 'auth.json'))) return { mode: 'chatgpt', authDir }
+  throw new Error(
+    'No credentials for the evals. Either run `node lab/evals/codex-run.mjs login` once to sign in with ChatGPT for the evals only, or set CODEX_API_KEY to an OpenAI API key.',
+  )
 }
 
-export function buildCodexEnv({ env, codexHome }) {
-  return { ...env, CODEX_HOME: codexHome, CODEX_API_KEY: apiKeyFrom(env) }
+export function buildCodexEnv({ env, codexHome, auth }) {
+  const { CODEX_API_KEY, OPENAI_API_KEY, ...rest } = env
+  return { ...rest, CODEX_HOME: codexHome, ...(auth.mode === 'apikey' ? { CODEX_API_KEY: auth.key } : {}) }
 }
 
-export function prepareCodexHome({ harnessDir, homesDir = HOMES_DIR }) {
+export function prepareCodexHome({ harnessDir, auth, homesDir = HOMES_DIR }) {
   fs.mkdirSync(homesDir, { recursive: true })
   const codexHome = fs.mkdtempSync(path.join(homesDir, 'home-'))
   applyTarget({ name: 'codex', flavour: 'codex', sourceDir: harnessDir, targetDir: codexHome })
+  if (auth.mode === 'chatgpt') {
+    const configFile = path.join(codexHome, 'config.toml')
+    fs.writeFileSync(configFile, `${FILE_STORE}${fs.readFileSync(configFile, 'utf8')}`)
+    fs.copyFileSync(path.join(auth.authDir, 'auth.json'), path.join(codexHome, 'auth.json'))
+    fs.chmodSync(path.join(codexHome, 'auth.json'), 0o600)
+  }
   return codexHome
+}
+
+function lastRefreshOf(file) {
+  try {
+    return Date.parse(JSON.parse(fs.readFileSync(file, 'utf8')).last_refresh ?? '') || 0
+  } catch {
+    return 0
+  }
+}
+
+// Keeps the tokens that Codex refreshed during a run for the next run.
+export function keepRefreshedAuth({ codexHome, auth }) {
+  if (auth.mode !== 'chatgpt') return false
+  const used = path.join(codexHome, 'auth.json')
+  const kept = path.join(auth.authDir, 'auth.json')
+  if (lastRefreshOf(used) <= lastRefreshOf(kept)) return false
+  const temporary = `${kept}.${process.pid}.tmp`
+  fs.copyFileSync(used, temporary)
+  fs.chmodSync(temporary, 0o600)
+  fs.renameSync(temporary, kept)
+  return true
+}
+
+function login({ authDir = AUTH_DIR, binary = 'codex' } = {}) {
+  fs.mkdirSync(authDir, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(authDir, 'config.toml'), FILE_STORE)
+  return new Promise((resolve) => {
+    const child = spawn(binary, ['login'], { env: { ...process.env, CODEX_HOME: authDir }, stdio: 'inherit' })
+    child.on('close', (code) => resolve(code ?? 1))
+    child.on('error', () => resolve(1))
+  })
 }
 
 function runCodex({ cwd, args, env, timeoutMs, binary = 'codex' }) {
@@ -156,6 +208,18 @@ async function withDirectory(create, work) {
   }
 }
 
+// The tokens that Codex refreshed are kept before the home is removed, even
+// when the run failed.
+async function withCodexHome({ harnessDir, auth }, work) {
+  return withDirectory(() => prepareCodexHome({ harnessDir, auth }), async (codexHome) => {
+    try {
+      return await work(codexHome)
+    } finally {
+      keepRefreshedAuth({ codexHome, auth })
+    }
+  })
+}
+
 function fixtureDirectory() {
   return fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR ?? '/tmp'), 'codex-eval-'))
 }
@@ -169,12 +233,12 @@ function lastText(events) {
   return texts.length ? texts.at(-1).text.replace(/\s+/g, ' ').slice(0, 240) : ''
 }
 
-async function executeRun({ members, harnessDir, model, timeoutMs, runner, runsDir }) {
+async function executeRun({ members, harnessDir, auth, model, timeoutMs, runner, runsDir }) {
   const [lead] = members
-  return withDirectory(() => prepareCodexHome({ harnessDir }), (codexHome) =>
+  return withCodexHome({ harnessDir, auth }, (codexHome) =>
     withDirectory(fixtureDirectory, async (dir) => {
       lead.setup(dir)
-      const env = buildCodexEnv({ env: process.env, codexHome })
+      const env = buildCodexEnv({ env: process.env, codexHome, auth })
       const result = await runConversation({
         runner,
         cwd: dir,
@@ -199,12 +263,12 @@ async function executeRun({ members, harnessDir, model, timeoutMs, runner, runsD
   )
 }
 
-export async function runSuite({ scenarios, harnessDir, model, runs, concurrency, timeoutMs, runner = runCodex, runsDir }) {
-  const limit = createLimiter(concurrency)
+export async function runSuite({ scenarios, harnessDir, auth, model, runs, concurrency, timeoutMs, runner = runCodex, runsDir }) {
+  const limit = createLimiter(auth.mode === 'chatgpt' ? 1 : concurrency)
   const perGroup = await Promise.all(
     groupScenarios(scenarios).map(async (members) => {
       const attempts = await Promise.all(
-        Array.from({ length: runs }, () => limit(() => executeRun({ members, harnessDir, model, timeoutMs, runner, runsDir }))),
+        Array.from({ length: runs }, () => limit(() => executeRun({ members, harnessDir, auth, model, timeoutMs, runner, runsDir }))),
       )
       return members.map((scenario, index) => [scenario.id, summarise({ scenario, outcomes: attempts.map((outcome) => outcome[index]) })])
     }),
@@ -222,7 +286,7 @@ const VALUE_OPTIONS = ['--harness', '--label', '--runs', '--concurrency', '--onl
 
 export function parseArgs(argv) {
   const [command, ...rest] = argv
-  if (!['probe', 'capture', 'compare'].includes(command)) throw new Error('Use probe, capture or compare.')
+  if (!['login', 'probe', 'capture', 'compare'].includes(command)) throw new Error('Use login, probe, capture or compare.')
   const options = { command, harness: path.join(REPO_DIR, '.codex'), runs: 3, concurrency: 2, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }
   for (let index = 0; index < rest.length; index += 2) {
     const name = rest[index]
@@ -244,14 +308,14 @@ export function resultPath({ baselinesDir = BASELINES_DIR, label }) {
   return path.join(baselinesDir, `${harness}-${name}.json`)
 }
 
-async function probe({ options, log }) {
-  return withDirectory(() => prepareCodexHome({ harnessDir: options.harness }), (codexHome) =>
+async function probe({ options, auth, log }) {
+  return withCodexHome({ harnessDir: options.harness, auth }, (codexHome) =>
     withDirectory(fixtureDirectory, async (dir) => {
       fs.writeFileSync(path.join(dir, 'package.json'), '{ "scripts": { "test": "node --test" } }\n')
       const result = await runCodex({
         cwd: dir,
         args: buildCodexArgs({ prompt: PROBE_PROMPT, model: options.model }),
-        env: buildCodexEnv({ env: process.env, codexHome }),
+        env: buildCodexEnv({ env: process.env, codexHome, auth }),
         timeoutMs: options.timeoutSeconds * 1000,
       })
       const rollouts = readRollouts(codexHome)
@@ -272,18 +336,25 @@ async function probe({ options, log }) {
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   const log = console.log
-  if (options.command === 'probe') return probe({ options, log })
+  if (options.command === 'login') return login()
   if (options.command === 'compare') {
-    const read = (label) => JSON.parse(fs.readFileSync(resultPath({ label }), 'utf8'))
+    const read = (label) => {
+      const file = resultPath({ label })
+      if (!fs.existsSync(file)) throw new Error(`There is no capture ${label} at ${file}. Run capture --label ${label.split(':').at(-1)} first.`)
+      return JSON.parse(fs.readFileSync(file, 'utf8'))
+    }
     const { lines, failed } = compareSummaries({ baseline: read(options.baseline), candidate: read(options.candidate) })
     lines.forEach((line) => log(line))
     return failed ? 1 : 0
   }
-  apiKeyFrom(process.env)
+  const auth = resolveAuth({ env: process.env })
+  log(auth.mode === 'apikey' ? 'Authenticating with the API key.' : `Authenticating with the eval ChatGPT login in ${auth.authDir}, one session at a time.`)
+  if (options.command === 'probe') return probe({ options, auth, log })
   const { scenarios: all } = await import('./scenarios.mjs')
   const summary = await runSuite({
     scenarios: all.filter((scenario) => options.only.includes(scenario.id)),
     harnessDir: options.harness,
+    auth,
     model: options.model,
     runs: options.runs,
     concurrency: options.concurrency,
