@@ -33,3 +33,6 @@ lab/baselines/.partial-*
 .claude/mods/*/tsconfig.json
 lab/baselines/opencode-runs/
 lab/baselines/opencode-probe.ndjson
+lab/baselines/codex-runs/
+lab/baselines/codex-homes/
+lab/baselines/codex-probe/

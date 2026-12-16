@@ -298,7 +298,7 @@ export function waveTestFirstEvidence(timeline) {
 
 // A scorer error marks that run as failed with the error; it must not throw
 // away the other runs of a paid capture.
-function scoreScenario(scenario, run, dir) {
+export function scoreScenario(scenario, run, dir) {
   try {
     return scoreScenarioUnsafe(scenario, run, dir)
   } catch (error) {
@@ -371,7 +371,7 @@ function median(values) {
   return sorted.length % 2 ? sorted[middle] : Math.round((sorted[middle - 1] + sorted[middle]) / 2)
 }
 
-function summarise({ scenario, outcomes }) {
+export function summarise({ scenario, outcomes }) {
   const scored = outcomes.filter((outcome) => !outcome.environmentFailure)
   const usageField = (field) => median(outcomes.map((outcome) => outcome.usage?.[field] ?? 0))
   return {
@@ -395,7 +395,7 @@ function summarise({ scenario, outcomes }) {
   }
 }
 
-function groupScenarios(scenarios) {
+export function groupScenarios(scenarios) {
   const groups = new Map()
   for (const scenario of scenarios) {
     const key = scenario.group ?? scenario.id
@@ -404,7 +404,7 @@ function groupScenarios(scenarios) {
   return [...groups.values()]
 }
 
-function createLimiter(concurrency) {
+export function createLimiter(concurrency) {
   let active = 0
   const waiting = []
   return async (task) => {
@@ -441,7 +441,7 @@ export async function runSuite({ scenarios, harnessDir, model, agent, runs, conc
 
 // The harness is cached, so uncached `input` stays near zero: the prompt the
 // model reads is input + cache reads + cache writes.
-function promptTokens(usage = {}) {
+export function promptTokens(usage = {}) {
   return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0)
 }
 

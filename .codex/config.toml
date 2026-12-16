@@ -1,0 +1,12 @@
+# Managed by lab/promote.mjs. On promote, these keys replace the same keys in
+# ~/.codex/config.toml, and every other key there stays as it is.
+
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+review_model = "gpt-6.3-astra"
+
+[features]
+omit_skill_descriptions = false
+
+[mcp_servers.codebase-memory-mcp]
+command = "/Users/jose.romero/.local/bin/codebase-memory-mcp"

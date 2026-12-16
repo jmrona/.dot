@@ -1,0 +1,52 @@
+{
+  "description": "Harness hooks from the .dot repository. lab/promote.mjs fills in {{NODE}} and {{CODEX_HOME}}.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{NODE}}\" \"{{CODEX_HOME}}/hooks/language-rules.mjs\"",
+            "statusMessage": "Loading language rules",
+            "additionalContextLimit": 12000
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{NODE}}\" \"{{CODEX_HOME}}/hooks/language-rules.mjs\"",
+            "statusMessage": "Loading language rules",
+            "additionalContextLimit": 12000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{NODE}}\" \"{{CODEX_HOME}}/hooks/language-rules.mjs\"",
+            "statusMessage": "Checking language rules"
+          }
+        ]
+      },
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{NODE}}\" \"{{CODEX_HOME}}/hooks/git-guard.mjs\"",
+            "statusMessage": "Checking git command"
+          }
+        ]
+      }
+    ]
+  }
+}

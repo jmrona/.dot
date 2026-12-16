@@ -69,6 +69,25 @@ export function measureHarness(harnessDir) {
   }
 }
 
+function tomlDescription(text) {
+  const match = /^description\s*=\s*"(.*)"$/m.exec(text)
+  return match ? match[1] : ''
+}
+
+export function measureCodex(codexDir) {
+  const agentsFile = path.join(codexDir, 'AGENTS.md')
+  if (!fs.existsSync(agentsFile)) return undefined
+  const agentsMd = entry(codexDir, agentsFile, read(agentsFile))
+  const agentDescriptions = listFiles(path.join(codexDir, 'agents'), /\.toml$/).map((file) => entry(codexDir, file, tomlDescription(read(file))))
+  return { agentsMd, agentDescriptions, total: agentsMd.tokens + sum(agentDescriptions) }
+}
+
+export function codexBudgetProblems(codexReport, budget) {
+  if (codexReport === undefined || budget.codexAlwaysOn === undefined) return []
+  if (codexReport.total <= budget.codexAlwaysOn) return []
+  return [`The Codex always-on context is ~${codexReport.total} tokens, over the budget of ${budget.codexAlwaysOn}.`]
+}
+
 export function formatReport(report, { top = 10 } = {}) {
   const lines = [`Always-on harness context: ~${report.alwaysOnTotal} tokens (estimate: characters / ${CHARACTERS_PER_TOKEN})`]
   for (const [group, items] of Object.entries(report.alwaysOn)) {
@@ -123,8 +142,11 @@ export function runCli(args, { repoDir, log = console.log, error = console.error
     error(`The always-on context is ~${report.alwaysOnTotal} tokens, over the budget of ${options.max}.`)
     return 1
   }
+  const codexReport = options.harnessDir === undefined ? measureCodex(path.join(repoDir, '.codex')) : undefined
+  if (codexReport !== undefined && !options.json) log(`Codex always-on context (AGENTS.md and agent descriptions): ~${codexReport.total} tokens`)
   if (options.budgetFile !== undefined) {
-    const problems = budgetProblems(report, JSON.parse(fs.readFileSync(options.budgetFile, 'utf8')))
+    const budget = JSON.parse(fs.readFileSync(options.budgetFile, 'utf8'))
+    const problems = [...budgetProblems(report, budget), ...codexBudgetProblems(codexReport, budget)]
     if (problems.length > 0) {
       error([...problems, 'Compress the file, or raise the budget in the same commit and say why.'].join('\n'))
       return 1

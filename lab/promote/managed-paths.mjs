@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
+export const RENDERED_KINDS = new Set(['json', 'template', 'toml'])
+
 export const MOD_EXCLUDES = ['/.claude-plugin/types', '/tsconfig.json']
 
 const PLUGIN_EXCLUDES = ['/status.json', '/config.json']
@@ -19,6 +21,28 @@ const LAYOUTS = {
     files: ['AGENTS.md', 'package.json'],
     jsonFiles: ['opencode.json', 'cli.json'],
   },
+  codex: {
+    directories: ['agents', 'rules'],
+    subfolderParents: [],
+    files: ['AGENTS.md'],
+    jsonFiles: [],
+  },
+}
+
+const GIT_GUARD_EXCLUDES = ['*.test.ts', '/hooks.json', '/register.ts']
+
+function codexEntries(sourceDir) {
+  const repoDir = path.dirname(sourceDir)
+  const borrowed = [
+    { relativePath: 'hooks/git-guard', source: path.join(repoDir, '.claude', 'mods', 'git-guard', 'hooks'), excludes: GIT_GUARD_EXCLUDES },
+    { relativePath: 'language-rules', source: path.join(repoDir, '.opencode', 'rules'), excludes: ['/common'] },
+  ]
+  return [
+    ...entriesFor(sourceDir, ['hooks'], 'directory').map((entry) => ({ ...entry, excludes: ['/git-guard'] })),
+    ...borrowed.filter((entry) => fs.existsSync(entry.source)).map((entry) => ({ ...entry, kind: 'directory' })),
+    ...entriesFor(sourceDir, ['hooks.json'], 'template'),
+    ...entriesFor(sourceDir, ['config.toml'], 'toml'),
+  ]
 }
 
 function exists(sourceDir, relativePath) {
@@ -64,6 +88,7 @@ export function listManagedEntries(sourceDir, flavour) {
     ...pluginConfigEntries(sourceDir, subfolders),
     ...entriesFor(sourceDir, layout.files, 'file'),
     ...entriesFor(sourceDir, layout.jsonFiles, 'json'),
+    ...(flavour === 'codex' ? codexEntries(sourceDir) : []),
   ]
 }
 
@@ -92,10 +117,11 @@ function runRsync(entry, args) {
 }
 
 export function mirrorEntry(sourceDir, targetDir, entry, { dryRun }) {
-  if (entry.kind === 'json') {
-    throw new Error(`Cannot mirror "${entry.relativePath}" with rsync because JSON files are merged, not mirrored. Use the JSON merge step instead.`)
+  if (RENDERED_KINDS.has(entry.kind)) {
+    throw new Error(`Cannot mirror "${entry.relativePath}" with rsync because ${entry.kind} files are merged or rendered, not mirrored. Use the merge step instead.`)
   }
   const targetPath = path.join(targetDir, entry.relativePath)
   if (!dryRun) fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-  return runRsync(entry, buildRsyncArgs(entry, path.join(sourceDir, entry.relativePath), targetPath, dryRun))
+  const sourcePath = entry.source ?? path.join(sourceDir, entry.relativePath)
+  return runRsync(entry, buildRsyncArgs(entry, sourcePath, targetPath, dryRun))
 }

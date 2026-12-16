@@ -1,0 +1,16 @@
+# Pushing is the owner's decision. The git-guard hook blocks it inside the
+# sandbox, and this rule blocks it when a command asks to run outside it.
+prefix_rule(
+    pattern = ["git", "push"],
+    decision = "forbidden",
+    justification = "Pushes are forbidden. Stop and tell the user what to push.",
+    match = [
+        "git push",
+        "git push origin main",
+        "git push -u origin feature/x",
+    ],
+    not_match = [
+        "git pull",
+        "git status",
+    ],
+)

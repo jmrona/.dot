@@ -5,7 +5,8 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createBackup, restoreBackup } from './promote/backup.mjs'
 import { mergeJson, writeJsonAtomically } from './promote/json-merge.mjs'
-import { listManagedEntries, listTargetOnlyEntries, mirrorEntry } from './promote/managed-paths.mjs'
+import { RENDERED_KINDS, listManagedEntries, listTargetOnlyEntries, mirrorEntry } from './promote/managed-paths.mjs'
+import { mergeToml } from './promote/toml-merge.mjs'
 
 function padTwoDigits(value) {
   return String(value).padStart(2, '0')
@@ -72,7 +73,7 @@ export function parseClaudeCanaryOutput(streamJsonText, expectedGitGuardPath) {
 }
 
 export function findUncommittedHarnessChanges(repoDir) {
-  const result = spawnSync('git', ['status', '--porcelain', '--', '.claude', '.opencode'], { cwd: repoDir, encoding: 'utf8' })
+  const result = spawnSync('git', ['status', '--porcelain', '--', '.claude', '.opencode', '.codex'], { cwd: repoDir, encoding: 'utf8' })
   return result.stdout.split('\n').filter((line) => line.trim() !== '')
 }
 
@@ -141,12 +142,36 @@ function previewJsonEntry({ sourceDir, targetDir }, entry) {
   return { relativePath: entry.relativePath, changed: changed || !targetExisted, targetExisted, keptLocal, conflicts }
 }
 
+function readTextOrEmpty(filePath) {
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : ''
+}
+
+export function renderTemplate(text, { nodePath, codexHome }) {
+  return text.replaceAll('{{NODE}}', nodePath).replaceAll('{{CODEX_HOME}}', codexHome)
+}
+
+function renderTextEntry({ sourceDir, targetDir, nodePath = process.execPath }, entry) {
+  const sourceText = fs.readFileSync(path.join(sourceDir, entry.relativePath), 'utf8')
+  if (entry.kind === 'template') return { text: renderTemplate(sourceText, { nodePath, codexHome: targetDir }), conflicts: [] }
+  const { merged, conflicts } = mergeToml(readTextOrEmpty(path.join(targetDir, entry.relativePath)), sourceText)
+  return { text: merged, conflicts }
+}
+
+function previewRenderedEntry(target, entry) {
+  if (entry.kind === 'json') return previewJsonEntry(target, entry)
+  const targetPath = path.join(target.targetDir, entry.relativePath)
+  const targetExisted = fs.existsSync(targetPath)
+  const { text, conflicts } = renderTextEntry(target, entry)
+  const changed = !targetExisted || readTextOrEmpty(targetPath) !== text
+  return { relativePath: entry.relativePath, changed, targetExisted, keptLocal: [], conflicts }
+}
+
 export function previewTarget(target) {
   const managedEntries = listManagedEntries(target.sourceDir, target.flavour)
-  const jsonEntries = managedEntries.filter((entry) => entry.kind === 'json')
-  const mirroredEntries = managedEntries.filter((entry) => entry.kind !== 'json')
+  const jsonEntries = managedEntries.filter((entry) => RENDERED_KINDS.has(entry.kind))
+  const mirroredEntries = managedEntries.filter((entry) => !RENDERED_KINDS.has(entry.kind))
   const entries = mirroredEntries.map((entry) => previewMirroredEntry(target, entry))
-  const previewedJsonEntries = jsonEntries.map((entry) => previewJsonEntry(target, entry))
+  const previewedJsonEntries = jsonEntries.map((entry) => previewRenderedEntry(target, entry))
   return {
     name: target.name,
     entries,
@@ -163,9 +188,21 @@ function mergeJsonEntry({ sourceDir, targetDir }, entry) {
   writeJsonAtomically(targetPath, merged)
 }
 
+function writeTextAtomically(targetPath, text) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+  const temporaryPath = `${targetPath}.promote-${process.pid}`
+  fs.writeFileSync(temporaryPath, text)
+  fs.renameSync(temporaryPath, targetPath)
+}
+
+function writeRenderedEntry(target, entry) {
+  writeTextAtomically(path.join(target.targetDir, entry.relativePath), renderTextEntry(target, entry).text)
+}
+
 export function applyTarget(target) {
   for (const entry of listManagedEntries(target.sourceDir, target.flavour)) {
     if (entry.kind === 'json') mergeJsonEntry(target, entry)
+    else if (RENDERED_KINDS.has(entry.kind)) writeRenderedEntry(target, entry)
     else mirrorEntry(target.sourceDir, target.targetDir, entry, { dryRun: false })
   }
 }
@@ -338,13 +375,64 @@ export function claudeCanary({ claudeDir, environment = process.env }) {
   return parseClaudeCanaryOutput(result.stdout, path.join(claudeDir, 'mods', 'git-guard'))
 }
 
-const USAGE = 'Usage: node lab/promote.mjs [--apply] [--only claude|opencode] | --restore <stamp>'
-const TARGET_NAMES = ['claude', 'opencode']
+const CODEX_TIMEOUT_MS = 30_000
+
+function runInstalledHook(hookPath, event) {
+  return spawnSync(process.execPath, [hookPath], { input: JSON.stringify(event), encoding: 'utf8', timeout: CODEX_TIMEOUT_MS })
+}
+
+function parsedStdout(result) {
+  try {
+    return JSON.parse(result.stdout)
+  } catch {
+    return undefined
+  }
+}
+
+function gitGuardProblem(codexDir) {
+  const event = { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: os.tmpdir(), tool_input: { command: 'git push' } }
+  const output = parsedStdout(runInstalledHook(path.join(codexDir, 'hooks', 'git-guard.mjs'), event))
+  const decision = output?.hookSpecificOutput?.permissionDecision
+  return decision === 'deny' ? null : 'the installed git-guard hook did not deny `git push`'
+}
+
+function languageRulesProblem(codexDir) {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'promote-codex-'))
+  fs.writeFileSync(path.join(projectDir, 'tsconfig.json'), '{}')
+  const event = { hook_event_name: 'SessionStart', source: 'startup', session_id: `promote-${process.pid}`, cwd: projectDir }
+  const output = parsedStdout(runInstalledHook(path.join(codexDir, 'hooks', 'language-rules.mjs'), event))
+  fs.rmSync(projectDir, { recursive: true, force: true })
+  const context = output?.hookSpecificOutput?.additionalContext ?? ''
+  return context.includes('# TypeScript rules') ? null : 'the installed language-rules hook gave no TypeScript rules for a tsconfig project'
+}
+
+export function execPolicyProblem(result) {
+  if (result.error?.code === 'ENOENT') return 'codex is not on the PATH. Install the Codex CLI or add it to the PATH.'
+  if (result.error || result.status !== 0) return `codex execpolicy check failed: ${result.error?.message ?? result.stderr.trim()}`
+  const decision = parsedStdout(result)?.decision
+  return decision === 'forbidden' ? null : `rules/default.rules gives "${decision ?? 'no decision'}" for \`git push\` instead of "forbidden"`
+}
+
+export function codexCanary({ codexDir }) {
+  const rulesPath = path.join(codexDir, 'rules', 'default.rules')
+  const policy = spawnSync('codex', ['execpolicy', 'check', '--rules', rulesPath, '--', 'git', 'push'], { encoding: 'utf8', timeout: CODEX_TIMEOUT_MS })
+  const problem = gitGuardProblem(codexDir) ?? languageRulesProblem(codexDir) ?? execPolicyProblem(policy)
+  if (problem) return { ok: false, detail: problem }
+  return { ok: true, detail: 'the Codex hooks answer and rules/default.rules forbids git push' }
+}
+
+const USAGE = 'Usage: node lab/promote.mjs [--apply] [--only claude|opencode|codex] | --restore <stamp>'
+const TARGET_NAMES = ['claude', 'opencode', 'codex']
+
+function codexHomeOf(homeDir, environment = process.env) {
+  return environment.CODEX_HOME ?? path.join(homeDir, '.codex')
+}
 
 function buildRealTargets(repoDir, homeDir) {
   return [
     { name: 'claude', flavour: 'claude', sourceDir: path.join(repoDir, '.claude'), targetDir: path.join(homeDir, '.claude') },
     { name: 'opencode', flavour: 'opencode', sourceDir: path.join(repoDir, '.opencode'), targetDir: path.join(homeDir, '.config', 'opencode') },
+    { name: 'codex', flavour: 'codex', sourceDir: path.join(repoDir, '.codex'), targetDir: codexHomeOf(homeDir) },
   ]
 }
 
@@ -355,6 +443,7 @@ function buildRealCanaries(repoDir, homeDir) {
       repoTestsDir: path.join(repoDir, '.opencode', 'tests'),
       targetTestsDir: path.join(homeDir, '.config', 'opencode', 'tests'),
     }) },
+    { target: 'codex', run: async () => codexCanary({ codexDir: codexHomeOf(homeDir) }) },
   ]
 }
 
