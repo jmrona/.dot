@@ -6,6 +6,7 @@ This repository collects my dot directories, such as `.opencode` and `.claude`. 
 
 - [.opencode](.opencode/): the opencode v2 harness of agents, commands, plugins, rules and skills.
 - [.claude](.claude/): the Claude Code harness of rules, skills, hooks and statusline.
+- [.codex](.codex/): the Codex harness for the CLI and the desktop app. See [Codex](#codex).
 - [Claude Code mods](#claude-code-mods): the function-hook plugins that guard and monitor Claude Code sessions.
 
 ## Claude Code statusline
@@ -85,11 +86,11 @@ node lab/promote.mjs --apply
 node lab/promote.mjs --restore <stamp>
 ```
 
-- `node lab/promote.mjs` runs the preflight checks and prints a preview. It writes nothing. The preflight fails if `.claude` or `.opencode` has uncommitted changes, or if `node lab/integrity.mjs` or `node lab/surface.mjs check` fails.
+- `node lab/promote.mjs` runs the preflight checks and prints a preview. It writes nothing. The preflight fails if `.claude`, `.opencode` or `.codex` has uncommitted changes, or if `node lab/integrity.mjs` or `node lab/surface.mjs check` fails.
 - `node lab/promote.mjs --apply` backs up the managed paths, copies the harness and runs two canaries. If the copy or a canary fails, it restores the backup.
 - `node lab/promote.mjs --restore <stamp>` restores the backup with that stamp. If the stamp does not exist, the error lists the available stamps.
 
-The command manages the rules, hooks, skills, mods, `statusline-command.sh`, `.mcp.json` and `settings.json` of `~/.claude`. It also manages the rules, agents, commands, scripts, tests, skills, plugins, `AGENTS.md`, `package.json`, `opencode.json` and `cli.json` of `~/.config/opencode`.
+The command manages the rules, hooks, skills, mods, `statusline-command.sh`, `.mcp.json` and `settings.json` of `~/.claude`. It also manages the rules, agents, commands, scripts, tests, skills, plugins, `AGENTS.md`, `package.json`, `opencode.json` and `cli.json` of `~/.config/opencode`, and the `AGENTS.md`, agents, rules, hooks, language rules, `hooks.json` and `config.toml` of `~/.codex` (or `$CODEX_HOME`). Add `--only codex` to promote one target.
 
 Backups go to `~/.harness-backups/<stamp>/`, where the stamp is the local time as `YYYYMMDD-HHMMSS`.
 
@@ -157,6 +158,34 @@ Run these commands from the `.dot` repository root, because the paths are relati
 ### Turn a mod off
 
 Remove its path from `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`.
+
+## Codex
+
+`.codex/` holds the Codex harness. `node lab/promote.mjs --only codex --apply` installs it into `~/.codex`:
+
+- `AGENTS.md`: the global working agreements, condensed from `.opencode/rules/common`. Codex does not truncate the global file; the 32 KiB limit applies only to project files. `node lab/context-budget.mjs` checks it against `codexAlwaysOn`.
+- `agents/`: the `planner` and `final_reviewer` subagents on `gpt-6.3-astra`, and the `reviewer` on `gpt-6.2-sol`. `/review` uses `review_model`.
+- `rules/default.rules`: an exec policy that forbids `git push`.
+- `hooks.json` and `hooks/`: `language-rules.mjs` injects the rules of `.opencode/rules/<language>` when a session starts in a project of that language, or before the first patch to such a file. Codex has no `globs` for Markdown instructions, so the hook reads them instead. `git-guard.mjs` reuses the Claude git guard for every shell command.
+- `config.toml`: only the managed keys. The promotion merges them into the live file and keeps every other key, such as plugins and the desktop settings.
+
+After the first promotion, open `/hooks` in Codex and trust the two hooks. Codex runs no hook it has not trusted.
+
+Run the hook tests with `node --test .codex/tests/*.test.mjs`.
+
+### Codex evals
+
+`lab/evals/codex-run.mjs` runs the portable eval scenarios with `codex exec --json`. Each run installs the harness into a fresh `CODEX_HOME` under `lab/baselines/codex-homes/`. It never uses the login in `~/.codex`. It authenticates with the API key in `CODEX_API_KEY` when it is set. Otherwise it uses a ChatGPT login kept only for the evals, created once with `node lab/evals/codex-run.mjs login` in `lab/baselines/codex-auth/`. That login runs one session at a time and counts against your plan's limits.
+
+```sh
+read -s CODEX_API_KEY && export CODEX_API_KEY
+node lab/evals/codex-run.mjs probe
+node lab/evals/codex-run.mjs capture --label base --runs 3
+node lab/evals/codex-run.mjs compare --baseline opencode:base --candidate base
+unset CODEX_API_KEY
+```
+
+`probe` makes one cheap call and saves the raw output to `lab/baselines/codex-probe/`. `capture` writes `lab/baselines/codex-<label>.json`. `compare` reads `opencode:<label>` from an opencode capture.
 
 ## Notes
 

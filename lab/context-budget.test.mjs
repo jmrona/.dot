@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { budgetProblems, estimateTokens, measureHarness, parseArgs, runCli } from './context-budget.mjs'
+import { budgetProblems, codexBudgetProblems, estimateTokens, measureCodex, measureHarness, parseArgs, runCli } from './context-budget.mjs'
 
 function write(root, file, text) {
   fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
@@ -94,4 +94,15 @@ test('the repository harness reports every listed instruction file', () => {
   const report = measureHarness(repoHarness)
   assert.ok(report.alwaysOn.instructions.length > 0)
   for (const item of report.alwaysOn.instructions) assert.match(item.file, /^rules\/common\/.+\.md$/)
+})
+
+test('the Codex harness of the repository stays within its always-on budget', () => {
+  const repoDir = path.resolve(import.meta.dirname, '..')
+  const budget = JSON.parse(fs.readFileSync(path.join(repoDir, 'lab', 'context-budget.json'), 'utf8'))
+  assert.deepEqual(codexBudgetProblems(measureCodex(path.join(repoDir, '.codex')), budget), [])
+})
+
+test('codexBudgetProblems reports a Codex always-on context over its budget', () => {
+  const problems = codexBudgetProblems({ total: 3100 }, { codexAlwaysOn: 3000 })
+  assert.match(problems[0], /~3100 tokens, over the budget of 3000/)
 })
