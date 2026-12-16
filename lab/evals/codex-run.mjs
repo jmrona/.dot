@@ -89,15 +89,21 @@ export function resolveAuth({ env, authDir = AUTH_DIR }) {
   )
 }
 
+// HOME points at the run home too, because Codex reads user skills from
+// $HOME/.agents/skills: the run sees the harness skills and none of the real ones.
 export function buildCodexEnv({ env, codexHome, auth }) {
   const { CODEX_API_KEY, OPENAI_API_KEY, ...rest } = env
-  return { ...rest, CODEX_HOME: codexHome, ...(auth.mode === 'apikey' ? { CODEX_API_KEY: auth.key } : {}) }
+  return { ...rest, HOME: path.dirname(codexHome), CODEX_HOME: codexHome, ...(auth.mode === 'apikey' ? { CODEX_API_KEY: auth.key } : {}) }
 }
 
+// A run home holds .codex, the Codex home, and .agents/skills.
 export function prepareCodexHome({ harnessDir, auth, homesDir = HOMES_DIR }) {
   fs.mkdirSync(homesDir, { recursive: true })
-  const codexHome = fs.mkdtempSync(path.join(homesDir, 'home-'))
+  const runHome = fs.mkdtempSync(path.join(fs.realpathSync(homesDir), 'home-'))
+  const codexHome = path.join(runHome, '.codex')
+  fs.mkdirSync(codexHome)
   applyTarget({ name: 'codex', flavour: 'codex', sourceDir: harnessDir, targetDir: codexHome })
+  applyTarget({ name: 'codex-skills', flavour: 'agents', sourceDir: harnessDir, targetDir: path.join(runHome, '.agents') })
   if (auth.mode === 'chatgpt') {
     const configFile = path.join(codexHome, 'config.toml')
     fs.writeFileSync(configFile, `${FILE_STORE}${fs.readFileSync(configFile, 'utf8')}`)
@@ -199,25 +205,41 @@ function saveRaw({ runsDir, name, stdout, rollouts }) {
   rollouts.forEach((text, index) => fs.writeFileSync(`${stem}-rollout-${index}.jsonl`, text))
 }
 
-async function withDirectory(create, work) {
+// Codex can still be writing to its home for a moment after it exits, so a
+// failed removal is retried and then reported: it must not lose a capture.
+export function removeQuietly(dir, { rm = fs.rmSync, warn = console.warn } = {}) {
+  try {
+    rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    return true
+  } catch (error) {
+    warn(`Could not remove ${dir} (${error.code ?? error.message}); delete it by hand.`)
+    return false
+  }
+}
+
+async function withDirectory(create, work, remove = (dir) => removeQuietly(dir)) {
   const dir = create()
   try {
     return await work(dir)
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    remove(dir)
   }
 }
 
-// The tokens that Codex refreshed are kept before the home is removed, even
-// when the run failed.
+// The tokens that Codex refreshed are kept before the run home is removed,
+// even when the run failed.
 async function withCodexHome({ harnessDir, auth }, work) {
-  return withDirectory(() => prepareCodexHome({ harnessDir, auth }), async (codexHome) => {
-    try {
-      return await work(codexHome)
-    } finally {
-      keepRefreshedAuth({ codexHome, auth })
-    }
-  })
+  return withDirectory(
+    () => prepareCodexHome({ harnessDir, auth }),
+    async (codexHome) => {
+      try {
+        return await work(codexHome)
+      } finally {
+        keepRefreshedAuth({ codexHome, auth })
+      }
+    },
+    (codexHome) => removeQuietly(path.dirname(codexHome)),
+  )
 }
 
 function fixtureDirectory() {

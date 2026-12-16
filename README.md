@@ -176,7 +176,7 @@ Run the hook and skill tests with `node --test .codex/tests/*.test.mjs`. After a
 
 ### Codex evals
 
-`lab/evals/codex-run.mjs` runs the portable eval scenarios with `codex exec --json`. Each run installs the harness into a fresh `CODEX_HOME` under `lab/baselines/codex-homes/`. It never uses the login in `~/.codex`. It authenticates with the API key in `CODEX_API_KEY` when it is set. Otherwise it uses a ChatGPT login kept only for the evals, created once with `node lab/evals/codex-run.mjs login` in `lab/baselines/codex-auth/`. That login runs one session at a time and counts against your plan's limits.
+`lab/evals/codex-run.mjs` runs the portable eval scenarios with `codex exec --json`. Each run installs the harness into a fresh home under `lab/baselines/codex-homes/`: `CODEX_HOME` is its `.codex` and `HOME` points at it, so Codex reads the harness skills from its `.agents/skills` and none of yours. It never uses the login in `~/.codex`. It authenticates with the API key in `CODEX_API_KEY` when it is set. Otherwise it uses a ChatGPT login kept only for the evals, created once with `node lab/evals/codex-run.mjs login` in `lab/baselines/codex-auth/`. That login runs one session at a time and counts against your plan's limits.
 
 ```sh
 read -s CODEX_API_KEY && export CODEX_API_KEY
