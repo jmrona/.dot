@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdtempSync } from 'node:fs'
+import { cpSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -53,6 +53,10 @@ describe('git guard', () => {
 describe('installed hook', () => {
   function installedHook() {
     const home = mkdtempSync(join(tmpdir(), 'codex-home-'))
+    return installInto(home)
+  }
+
+  function installInto(home) {
     cpSync(HOOKS_DIR, join(home, 'hooks'), { recursive: true })
     cpSync(fileURLToPath(MODULES_URL), join(home, 'hooks', 'git-guard'), { recursive: true })
     return join(home, 'hooks', 'git-guard.mjs')
@@ -67,6 +71,13 @@ describe('installed hook', () => {
     const result = run(installedHook(), 'git push', repository('main'))
     const output = JSON.parse(result.stdout)
     assert.equal(output.hookSpecificOutput.permissionDecision, 'deny')
+  })
+
+  it('loads the TypeScript modules under a CommonJS package.json', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'codex-cjs-'))
+    writeFileSync(join(parent, 'package.json'), '{ "type": "commonjs" }\n')
+    const result = run(installInto(join(parent, '.codex')), 'git push', repository('main'))
+    assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, /Pushes are forbidden/)
   })
 
   it('prints nothing for an allowed command', () => {
