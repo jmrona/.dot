@@ -25,11 +25,52 @@ export function parseJsonLines(output) {
 
 const EDIT_KINDS = { add: 'Write', delete: 'Edit', update: 'Edit' }
 
+// Codex reports a command as the shell call that ran it, quoted, for example
+// `/bin/zsh -lc 'npm test'`. The scorers read the program that the model asked
+// for, as Claude and opencode report it, so the wrapper comes off here.
+const SHELL_WRAPPER = /^["']?(?:\S*\/)?(?:ba|z|da)?sh["']?\s+-l?c\s+([\s\S]+)$/
+
+function unquoteShellWord(text) {
+  let word = ''
+  let index = 0
+  while (index < text.length) {
+    const character = text[index]
+    if (character === "'") {
+      const end = text.indexOf("'", index + 1)
+      if (end === -1) return undefined
+      word += text.slice(index + 1, end)
+      index = end + 1
+    } else if (character === '"') {
+      index += 1
+      while (index < text.length && text[index] !== '"') {
+        if (text[index] === '\\' && '"\\$`\n'.includes(text[index + 1])) index += 1
+        word += text[index]
+        index += 1
+      }
+      if (index >= text.length) return undefined
+      index += 1
+    } else if (/\s/.test(character)) {
+      return undefined
+    } else {
+      if (character === '\\') index += 1
+      word += text[index] ?? ''
+      index += 1
+    }
+  }
+  return word
+}
+
+export function unwrapShellCommand(command) {
+  const match = SHELL_WRAPPER.exec(String(command).trim())
+  if (!match) return command
+  return unquoteShellWord(match[1].trim()) ?? command
+}
+
 function stepsOfItem(item, index) {
   const base = { timestamp: new Date(index).toISOString(), agent: 'parent' }
   switch (item.type) {
     case 'command_execution':
-      return [{ ...base, name: 'Bash', input: { command: item.command ?? '' }, result: item.aggregated_output ?? '', isError: item.exit_code !== 0 }]
+      return [{ ...base, name: 'Bash', input: { command: unwrapShellCommand(item.command ?? '') }, result: item.aggregated_output ?? '', isError: item.exit_code !== 0 }]
     case 'file_change':
       return (item.changes ?? []).map((change) => ({
         ...base,

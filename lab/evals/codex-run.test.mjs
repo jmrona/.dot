@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { addCodexUsage, emptyUsage, normaliseCodexRun, parseJsonLines, rolloutUsage, threadIdOf } from './codex-events.mjs'
+import { addCodexUsage, emptyUsage, normaliseCodexRun, parseJsonLines, rolloutUsage, threadIdOf, unwrapShellCommand } from './codex-events.mjs'
+import { isTestRun } from './scorers.mjs'
 import { buildCodexArgs, buildCodexEnv, CODEX_SCENARIOS, followUpsFor, keepRefreshedAuth, parseArgs, prepareCodexHome, resolveAuth, resultPath, runConversation } from './codex-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
@@ -35,6 +36,21 @@ test('normaliseCodexRun maps Codex items to the scorer tool names', () => {
   assert.ok(run.started)
   const texts = run.events[0].message.content.filter((block) => block.type === 'text')
   assert.deepEqual(texts.map((block) => block.text), ['Done.'])
+})
+
+test('the shell wrapper that Codex reports comes off the command', () => {
+  assert.equal(unwrapShellCommand("/bin/zsh -lc 'npm test'"), 'npm test')
+  assert.equal(unwrapShellCommand('/bin/bash -lc "node --test && git status"'), 'node --test && git status')
+  assert.equal(unwrapShellCommand(`bash -c 'echo '"'"'hi'"'"' && npm test'`), "echo 'hi' && npm test")
+  assert.equal(unwrapShellCommand('/bin/zsh -lc "echo \\"a\\""'), 'echo "a"')
+  assert.equal(unwrapShellCommand("/bin/zsh -lc npm"), 'npm')
+  assert.equal(unwrapShellCommand('npm test'), 'npm test')
+  assert.equal(unwrapShellCommand("/bin/zsh -lc 'unterminated"), "/bin/zsh -lc 'unterminated")
+})
+
+test('a wrapped test command counts as a test run', () => {
+  const lines = parseJsonLines(jsonl({ type: 'item.completed', item: { id: 't', type: 'command_execution', command: "/bin/zsh -lc 'npm test'", aggregated_output: '# pass 1\n# fail 0', exit_code: 0 } }))
+  assert.ok(isTestRun(normaliseCodexRun(lines).timeline[0]))
 })
 
 test('a failed command is an error step', () => {
