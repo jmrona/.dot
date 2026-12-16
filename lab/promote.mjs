@@ -413,12 +413,30 @@ export function execPolicyProblem(result) {
   return decision === 'forbidden' ? null : `rules/default.rules gives "${decision ?? 'no decision'}" for \`git push\` instead of "forbidden"`
 }
 
-export function codexCanary({ codexDir }) {
+function skillNameOf(skillFile) {
+  return /^---\n[\s\S]*?^name:\s*"?([\w-]+)"?\s*$/m.exec(fs.readFileSync(skillFile, 'utf8'))?.[1]
+}
+
+// Every skill folder of the repository must arrive with a SKILL.md whose name
+// Codex can read.
+export function skillsProblem({ sourceDir, skillsDir }) {
+  const sourceSkills = path.join(sourceDir, 'skills')
+  if (!fs.existsSync(sourceSkills)) return null
+  const names = fs.readdirSync(sourceSkills).filter((name) => fs.existsSync(path.join(sourceSkills, name, 'SKILL.md')))
+  const broken = names.filter((name) => {
+    const installed = path.join(skillsDir, name, 'SKILL.md')
+    return !fs.existsSync(installed) || skillNameOf(installed) !== name
+  })
+  return broken.length === 0 ? null : `these skills are missing or unreadable in ${skillsDir}: ${broken.join(', ')}`
+}
+
+export function codexCanary({ codexDir, sourceDir, skillsDir }) {
   const rulesPath = path.join(codexDir, 'rules', 'default.rules')
   const policy = spawnSync('codex', ['execpolicy', 'check', '--rules', rulesPath, '--', 'git', 'push'], { encoding: 'utf8', timeout: CODEX_TIMEOUT_MS })
-  const problem = gitGuardProblem(codexDir) ?? languageRulesProblem(codexDir) ?? execPolicyProblem(policy)
+  const skills = sourceDir && skillsDir ? skillsProblem({ sourceDir, skillsDir }) : null
+  const problem = gitGuardProblem(codexDir) ?? languageRulesProblem(codexDir) ?? execPolicyProblem(policy) ?? skills
   if (problem) return { ok: false, detail: problem }
-  return { ok: true, detail: 'the Codex hooks answer and rules/default.rules forbids git push' }
+  return { ok: true, detail: 'the Codex hooks answer, rules/default.rules forbids git push and the skills are installed' }
 }
 
 const USAGE = 'Usage: node lab/promote.mjs [--apply] [--only claude|opencode|codex] | --restore <stamp>'
@@ -433,6 +451,7 @@ function buildRealTargets(repoDir, homeDir) {
     { name: 'claude', flavour: 'claude', sourceDir: path.join(repoDir, '.claude'), targetDir: path.join(homeDir, '.claude') },
     { name: 'opencode', flavour: 'opencode', sourceDir: path.join(repoDir, '.opencode'), targetDir: path.join(homeDir, '.config', 'opencode') },
     { name: 'codex', flavour: 'codex', sourceDir: path.join(repoDir, '.codex'), targetDir: codexHomeOf(homeDir) },
+    { name: 'codex-skills', group: 'codex', flavour: 'agents', sourceDir: path.join(repoDir, '.codex'), targetDir: path.join(homeDir, '.agents') },
   ]
 }
 
@@ -443,11 +462,15 @@ function buildRealCanaries(repoDir, homeDir) {
       repoTestsDir: path.join(repoDir, '.opencode', 'tests'),
       targetTestsDir: path.join(homeDir, '.config', 'opencode', 'tests'),
     }) },
-    { target: 'codex', run: async () => codexCanary({ codexDir: codexHomeOf(homeDir) }) },
+    { target: 'codex', run: async () => codexCanary({
+      codexDir: codexHomeOf(homeDir),
+      sourceDir: path.join(repoDir, '.codex'),
+      skillsDir: path.join(homeDir, '.agents', 'skills'),
+    }) },
   ]
 }
 
-export function selectTargets(items, only, nameOf = (item) => item.name) {
+export function selectTargets(items, only, nameOf = (item) => item.group ?? item.name) {
   return only === undefined ? items : items.filter((item) => nameOf(item) === only)
 }
 

@@ -21,6 +21,14 @@ const LAYOUTS = {
     files: ['AGENTS.md', 'package.json'],
     jsonFiles: ['opencode.json', 'cli.json'],
   },
+  // The Codex skills: .codex/skills installs into ~/.agents/skills, the user
+  // skill folder that Codex reads.
+  agents: {
+    directories: [],
+    subfolderParents: [{ parent: 'skills', excludes: [] }],
+    files: [],
+    jsonFiles: [],
+  },
   codex: {
     directories: ['agents', 'rules'],
     subfolderParents: [],

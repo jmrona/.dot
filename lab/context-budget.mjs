@@ -79,7 +79,12 @@ export function measureCodex(codexDir) {
   if (!fs.existsSync(agentsFile)) return undefined
   const agentsMd = entry(codexDir, agentsFile, read(agentsFile))
   const agentDescriptions = listFiles(path.join(codexDir, 'agents'), /\.toml$/).map((file) => entry(codexDir, file, tomlDescription(read(file))))
-  return { agentsMd, agentDescriptions, total: agentsMd.tokens + sum(agentDescriptions) }
+  // config.toml sets omit_skill_descriptions = false, so Codex lists each
+  // skill's name and description in every session.
+  const skillDescriptions = fs.existsSync(path.join(codexDir, 'skills'))
+    ? skillFiles(codexDir).map((file) => entry(codexDir, file, listedFields(read(file))))
+    : []
+  return { agentsMd, agentDescriptions, skillDescriptions, total: agentsMd.tokens + sum(agentDescriptions) + sum(skillDescriptions) }
 }
 
 export function codexBudgetProblems(codexReport, budget) {
@@ -143,7 +148,7 @@ export function runCli(args, { repoDir, log = console.log, error = console.error
     return 1
   }
   const codexReport = options.harnessDir === undefined ? measureCodex(path.join(repoDir, '.codex')) : undefined
-  if (codexReport !== undefined && !options.json) log(`Codex always-on context (AGENTS.md and agent descriptions): ~${codexReport.total} tokens`)
+  if (codexReport !== undefined && !options.json) log(`Codex always-on context (AGENTS.md, agent and skill descriptions): ~${codexReport.total} tokens`)
   if (options.budgetFile !== undefined) {
     const budget = JSON.parse(fs.readFileSync(options.budgetFile, 'utf8'))
     const problems = [...budgetProblems(report, budget), ...codexBudgetProblems(codexReport, budget)]
