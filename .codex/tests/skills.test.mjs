@@ -22,6 +22,11 @@ export const PORTED_SKILLS = [
   'work-on-ticket',
 ]
 
+// Skills whose core rule already lives in the global AGENTS.md. Run on their
+// own, they doubled the eval cost (extra reviewer and auditor subagents) with
+// no gain in pass rate, so Codex runs them only when asked with $name.
+export const EXPLICIT_ONLY = ['requesting-code-review', 'test-driven-development', 'verification-before-completion']
+
 // Skills that the opencode harness has and Codex deliberately leaves to its
 // own orchestrator, Plan mode and plan tool. A Codex skill must not send the
 // model to them.
@@ -134,6 +139,15 @@ describe('Codex skills', () => {
       if (/spawn_agent|dispatch/i.test(text) && name !== 'summarize-diff') {
         assert.match(text, /_shared\/subagent-dispatch\.md/, `${name} dispatches without the dispatch rules`)
       }
+    }
+  })
+
+  it('runs the explicit-only skills only when asked for by name', () => {
+    for (const name of PORTED_SKILLS) {
+      const policyFile = path.join(SKILLS_DIR, name, 'agents', 'openai.yaml')
+      const policy = fs.existsSync(policyFile) ? fs.readFileSync(policyFile, 'utf8') : ''
+      const explicitOnly = /^policy:\n\s+allow_implicit_invocation:\s*false\s*$/m.test(policy)
+      assert.equal(explicitOnly, EXPLICIT_ONLY.includes(name), `${name}: allow_implicit_invocation`)
     }
   })
 })

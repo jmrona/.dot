@@ -1,0 +1,3 @@
+# Run only when asked for with $verification-before-completion: the global AGENTS.md already carries the rule.
+policy:
+  allow_implicit_invocation: false
