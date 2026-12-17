@@ -51,7 +51,7 @@ Attempt no fix until you have reproduced the bug against the current code (or no
 
 ## Testing
 
-- **No production code without a failing test first.** Write the test, run it and watch it fail for the expected reason. An error (syntax, import, missing symbol) is not a failure, and a test that passes at once tests nothing new. Then write the minimal code to pass, and confirm that nothing else broke.
+- **No production code without a failing test first.** Write the test, run it and watch it fail for the expected reason. An error (syntax, import, missing symbol) is not a failure, and a test that passes at once tests nothing new. If the test cannot load because the module or function does not exist yet, add a stub that loads and returns a wrong value, then run the test again until it fails on an assertion, before you write the real implementation. Then write the minimal code to pass, and confirm that nothing else broke.
 - This applies to features, bug fixes, behaviour-changing refactors, scripts and hooks. Every bug fix starts with a failing test that reproduces the bug. For instruction files and non-executable configuration, write a check first instead, such as a grep that fails before the edit.
 - Name the scenario and expected behaviour in a full phrase. Test one behaviour per test.
 - Exercise real code. Mock only true system boundaries: network, filesystem beyond a temporary directory, clocks, randomness. Never mock the code under test or collaborators that you own.
