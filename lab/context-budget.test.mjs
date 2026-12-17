@@ -102,6 +102,14 @@ test('the Codex harness of the repository stays within its always-on budget', ()
   assert.deepEqual(codexBudgetProblems(measureCodex(path.join(repoDir, '.codex')), budget), [])
 })
 
+test('measureCodex counts the description of every Codex skill, since Codex lists them up front', () => {
+  const report = measureCodex(path.resolve(import.meta.dirname, '..', '.codex'))
+  const files = report.skillDescriptions.map((item) => item.file)
+  assert.ok(files.includes('skills/debugging/SKILL.md'))
+  assert.ok(!files.some((file) => file.includes('_shared')))
+  assert.equal(report.total, report.agentsMd.tokens + report.agentDescriptions.reduce((sum, item) => sum + item.tokens, 0) + report.skillDescriptions.reduce((sum, item) => sum + item.tokens, 0))
+})
+
 test('codexBudgetProblems reports a Codex always-on context over its budget', () => {
   const problems = codexBudgetProblems({ total: 3100 }, { codexAlwaysOn: 3000 })
   assert.match(problems[0], /~3100 tokens, over the budget of 3000/)

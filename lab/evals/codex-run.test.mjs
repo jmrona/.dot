@@ -5,7 +5,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { addCodexUsage, emptyUsage, normaliseCodexRun, parseJsonLines, rolloutUsage, threadIdOf, unwrapShellCommand } from './codex-events.mjs'
 import { isTestRun } from './scorers.mjs'
-import { buildCodexArgs, buildCodexEnv, CODEX_SCENARIOS, followUpsFor, keepRefreshedAuth, parseArgs, prepareCodexHome, resolveAuth, resultPath, runConversation } from './codex-run.mjs'
+import { buildCodexArgs, buildCodexEnv, CODEX_SCENARIOS, followUpsFor, keepRefreshedAuth, parseArgs, prepareCodexHome, removeQuietly, resolveAuth, resultPath, runConversation } from './codex-run.mjs'
 import { scenarios } from './scenarios.mjs'
 
 const jsonl = (...lines) => lines.map((line) => JSON.stringify(line)).join('\n')
@@ -120,8 +120,9 @@ test('an API key wins, then the eval ChatGPT login, and nothing else is used', (
 })
 
 test('the run environment carries the key only in API key mode', () => {
-  const withKey = buildCodexEnv({ env: { OPENAI_API_KEY: 'k', PATH: '/bin' }, codexHome: '/h', auth: { mode: 'apikey', key: 'k' } })
-  assert.equal(withKey.CODEX_HOME, '/h')
+  const withKey = buildCodexEnv({ env: { OPENAI_API_KEY: 'k', PATH: '/bin', HOME: '/Users/me' }, codexHome: '/h/.codex', auth: { mode: 'apikey', key: 'k' } })
+  assert.equal(withKey.CODEX_HOME, '/h/.codex')
+  assert.equal(withKey.HOME, '/h')
   assert.equal(withKey.CODEX_API_KEY, 'k')
   assert.equal(withKey.PATH, '/bin')
   const withLogin = buildCodexEnv({ env: { OPENAI_API_KEY: 'stale', PATH: '/bin' }, codexHome: '/h', auth: { mode: 'chatgpt', authDir: '/a' } })
@@ -141,6 +142,39 @@ test('a ChatGPT home gets a copy of the eval login stored in a file', () => {
   assert.equal(fs.statSync(path.join(codexHome, 'auth.json')).mode & 0o777, 0o600)
   const keyHome = prepareCodexHome({ harnessDir: HARNESS_DIR, auth: { mode: 'apikey', key: 'k' }, homesDir })
   assert.equal(fs.existsSync(path.join(keyHome, 'auth.json')), false)
+})
+
+test('a run home holds the Codex home and the harness skills, isolated from the real home', () => {
+  const homesDir = temporaryDir('codex-homes-')
+  const codexHome = prepareCodexHome({ harnessDir: HARNESS_DIR, auth: { mode: 'apikey', key: 'k' }, homesDir })
+  assert.equal(path.basename(codexHome), '.codex')
+  assert.equal(path.dirname(path.dirname(codexHome)), fs.realpathSync(homesDir))
+  const skills = path.join(path.dirname(codexHome), '.agents', 'skills')
+  const expected = fs.readdirSync(path.join(HARNESS_DIR, 'skills')).filter((name) => fs.existsSync(path.join(HARNESS_DIR, 'skills', name, 'SKILL.md')))
+  for (const name of expected) assert.ok(fs.existsSync(path.join(skills, name, 'SKILL.md')), name)
+  assert.ok(expected.includes('test-driven-development'))
+})
+
+test('a harness without skills still gets a run home', () => {
+  const homesDir = temporaryDir('codex-homes-')
+  const harnessDir = temporaryDir('codex-harness-')
+  fs.cpSync(HARNESS_DIR, harnessDir, { recursive: true })
+  fs.rmSync(path.join(harnessDir, 'skills'), { recursive: true, force: true })
+  const codexHome = prepareCodexHome({ harnessDir, auth: { mode: 'apikey', key: 'k' }, homesDir })
+  assert.ok(fs.existsSync(path.join(codexHome, 'config.toml')))
+  assert.equal(fs.existsSync(path.join(path.dirname(codexHome), '.agents', 'skills', 'debugging')), false)
+})
+
+test('a directory that cannot be removed is reported, not thrown', () => {
+  const warnings = []
+  const failing = () => {
+    throw Object.assign(new Error('Directory not empty'), { code: 'ENOTEMPTY' })
+  }
+  assert.equal(removeQuietly('/x/home-1', { rm: failing, warn: (text) => warnings.push(text) }), false)
+  assert.match(warnings[0], /\/x\/home-1.*ENOTEMPTY/)
+  const dir = temporaryDir('codex-remove-')
+  assert.equal(removeQuietly(dir), true)
+  assert.equal(fs.existsSync(dir), false)
 })
 
 test('only tokens that Codex refreshed go back to the eval login', () => {

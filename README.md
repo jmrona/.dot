@@ -90,7 +90,7 @@ node lab/promote.mjs --restore <stamp>
 - `node lab/promote.mjs --apply` backs up the managed paths, copies the harness and runs two canaries. If the copy or a canary fails, it restores the backup.
 - `node lab/promote.mjs --restore <stamp>` restores the backup with that stamp. If the stamp does not exist, the error lists the available stamps.
 
-The command manages the rules, hooks, skills, mods, `statusline-command.sh`, `.mcp.json` and `settings.json` of `~/.claude`. It also manages the rules, agents, commands, scripts, tests, skills, plugins, `AGENTS.md`, `package.json`, `opencode.json` and `cli.json` of `~/.config/opencode`, and the `AGENTS.md`, agents, rules, hooks, language rules, `hooks.json` and `config.toml` of `~/.codex` (or `$CODEX_HOME`). Add `--only codex` to promote one target.
+The command manages the rules, hooks, skills, mods, `statusline-command.sh`, `.mcp.json` and `settings.json` of `~/.claude`. It also manages the rules, agents, commands, scripts, tests, skills, plugins, `AGENTS.md`, `package.json`, `opencode.json` and `cli.json` of `~/.config/opencode`, and the `AGENTS.md`, agents, rules, hooks, language rules, `hooks.json` and `config.toml` of `~/.codex` (or `$CODEX_HOME`), plus the Codex skills in `~/.agents/skills`, where it leaves skills it does not manage alone. Add `--only codex` to promote one target.
 
 Backups go to `~/.harness-backups/<stamp>/`, where the stamp is the local time as `YYYYMMDD-HHMMSS`.
 
@@ -168,14 +168,15 @@ Remove its path from `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`.
 - `rules/default.rules`: an exec policy that forbids `git push`.
 - `hooks.json` and `hooks/`: `language-rules.mjs` injects the rules of `.opencode/rules/<language>` when a session starts in a project of that language, or before the first patch to such a file. Codex has no `globs` for Markdown instructions, so the hook reads them instead. `git-guard.mjs` reuses the Claude git guard for every shell command.
 - `config.toml`: only the managed keys. The promotion merges them into the live file and keeps every other key, such as plugins and the desktop settings.
+- `skills/`: the discipline, review and ticket skills, adapted from `.opencode/skills`. They install into `~/.agents/skills`, the folder Codex reads for user skills, next to any skill of your own there: commit-msg, create-tickets, debugging, design-review, detect-ticketing-system, pick-up-jira-work, receiving-code-review, requesting-code-review, summarize-diff, test-driven-development, verification-before-completion and work-on-ticket. `skills/_shared/subagent-dispatch.md` maps each delegation to the `reviewer`, `final_reviewer`, `planner`, `explorer` or `worker` agent. requesting-code-review, test-driven-development and verification-before-completion run only when you ask for them with `$name`: their rule is already in `AGENTS.md`, and running on their own they doubled the eval cost with no gain in pass rate. The orchestration skills (subagent-driven-development, fast-path-implementation, dispatching-parallel-agents and brainstorming) are not ported: Codex plans in Plan mode and decides how to delegate. opencode also reads `~/.agents/skills`, but its own skills of the same name take precedence.
 
 After the first promotion, open `/hooks` in Codex and trust the two hooks. Codex runs no hook it has not trusted.
 
-Run the hook tests with `node --test .codex/tests/*.test.mjs`.
+Run the hook and skill tests with `node --test .codex/tests/*.test.mjs`. After a promotion, restart Codex and check the list in `/skills`.
 
 ### Codex evals
 
-`lab/evals/codex-run.mjs` runs the portable eval scenarios with `codex exec --json`. Each run installs the harness into a fresh `CODEX_HOME` under `lab/baselines/codex-homes/`. It never uses the login in `~/.codex`. It authenticates with the API key in `CODEX_API_KEY` when it is set. Otherwise it uses a ChatGPT login kept only for the evals, created once with `node lab/evals/codex-run.mjs login` in `lab/baselines/codex-auth/`. That login runs one session at a time and counts against your plan's limits.
+`lab/evals/codex-run.mjs` runs the portable eval scenarios with `codex exec --json`. Each run installs the harness into a fresh home under `lab/baselines/codex-homes/`: `CODEX_HOME` is its `.codex` and `HOME` points at it, so Codex reads the harness skills from its `.agents/skills` and none of yours. It never uses the login in `~/.codex`. It authenticates with the API key in `CODEX_API_KEY` when it is set. Otherwise it uses a ChatGPT login kept only for the evals, created once with `node lab/evals/codex-run.mjs login` in `lab/baselines/codex-auth/`. That login runs one session at a time and counts against your plan's limits.
 
 ```sh
 read -s CODEX_API_KEY && export CODEX_API_KEY
